@@ -325,3 +325,143 @@ class DataRecorder:
 
         return output_filepath
 
+    @staticmethod
+    def correct_loop_closure(input_filepath, output_filepath=None,
+                             start_pos=(0.0, 0.0),
+                             end_pos=None,
+                             use_timestamp=True):
+        """ループ閉じ込み（Loop Closure）による位置の累積ドリフト逆補正。
+
+        測定開始点と終了点（通常は同じスタート地点に戻ってきた状態）のズレを検出し、
+        測定中に時間とともに蓄積した位置ドリフト誤差を過去の全データに対して線形按分して解消します。
+        元のCSVファイルを変更せず、補正済みの新しいCSVファイルを別名で生成します。
+
+        Args:
+            input_filepath  : 入力元CSVパス。
+            output_filepath : 出力先CSVパス（省略時は input_filepath + '_loop_corrected.csv'）。
+            start_pos       : 測定開始時の真の座標 (x, y) / (c, r)（デフォルト: (0.0, 0.0)）。
+            end_pos         : 測定終了時の真の座標 (x, y) / (c, r)（省略時は start_pos と同じ地点）。
+            use_timestamp   : Trueの場合、経過時間比率で補正。Falseの場合は測定点数のインデックス比率で補正。
+
+        Returns:
+            dict: {
+                "output_filepath": 出力先ファイルパス,
+                "total_rows": 補正されたデータ行数,
+                "drift_x": 検出されたX軸(c)の総ドリフト量 [m],
+                "drift_y": 検出されたY軸(r)の総ドリフト量 [m],
+                "drift_total": 検出された総ドリフト距離 [m]
+            }
+        """
+        if not os.path.exists(input_filepath):
+            raise FileNotFoundError(f"ファイルが見つかりません: {input_filepath}")
+
+        if output_filepath is None:
+            base, ext = os.path.splitext(input_filepath)
+            output_filepath = f"{base}_loop_corrected{ext}"
+
+        if end_pos is None:
+            end_pos = start_pos
+
+        true_c_start, true_r_start = float(start_pos[0]), float(start_pos[1])
+        true_c_end, true_r_end = float(end_pos[0]), float(end_pos[1])
+
+        rows = []
+        header = None
+
+        with open(input_filepath, mode='r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            for r in reader:
+                if r and len(r) >= 2:
+                    rows.append(r)
+
+        if len(rows) < 2:
+            raise ValueError(f"補正を行うには最低2点以上のデータが必要です（現在: {len(rows)}件）")
+
+        # 測定上の最初と最後の位置を取得
+        try:
+            first_r = float(rows[0][0])
+            first_c = float(rows[0][1])
+            last_r = float(rows[-1][0])
+            last_c = float(rows[-1][1])
+        except ValueError as e:
+            raise ValueError(f"位置データのパースに失敗しました: {e}")
+
+        # 開始点と終了点でのズレ（ドリフト量）を算出
+        init_err_c = first_c - true_c_start
+        init_err_r = first_r - true_r_start
+
+        drift_c = last_c - true_c_end
+        drift_r = last_r - true_r_end
+        drift_total = math.sqrt(drift_c**2 + drift_r**2)
+
+        # タイムスタンプのパース
+        times = []
+        parse_ts_success = False
+        if use_timestamp and len(rows[0]) >= 18:
+            try:
+                for row in rows:
+                    ts_str = row[17].strip()
+                    # ISO形式などのパース
+                    dt = datetime.fromisoformat(ts_str)
+                    times.append(dt.timestamp())
+                parse_ts_success = True
+            except Exception:
+                times = []
+                parse_ts_success = False
+
+        corrected_rows = []
+        n_rows = len(rows)
+
+        if parse_ts_success and times[-1] > times[0]:
+            t_start = times[0]
+            t_total = times[-1] - t_start
+        else:
+            t_start = 0.0
+            t_total = max(1.0, float(n_rows - 1))
+
+        for idx, row in enumerate(rows):
+            new_row = list(row)
+            try:
+                meas_r = float(row[0])
+                meas_c = float(row[1])
+
+                # 時間比率またはインデックス比率による補正重み w (0.0 〜 1.0)
+                if parse_ts_success and t_total > 0:
+                    w = (times[idx] - t_start) / t_total
+                else:
+                    w = idx / max(1, n_rows - 1)
+
+                w = max(0.0, min(1.0, w))
+
+                # 線形按分による補正値
+                corr_c = meas_c - (init_err_c + w * (drift_c - init_err_c))
+                corr_r = meas_r - (init_err_r + w * (drift_r - init_err_r))
+
+                new_row[0] = round(corr_r, 4)  # r (pos_y)
+                new_row[1] = round(corr_c, 4)  # c (pos_x)
+            except ValueError:
+                pass
+
+            corrected_rows.append(new_row)
+
+        with open(output_filepath, mode='w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            if header:
+                writer.writerow(header)
+            writer.writerows(corrected_rows)
+
+        print(f"[Loop Closure] 位置累積ドリフトを補正しました:")
+        print(f"  ・補正件数     : {len(corrected_rows)} 件")
+        print(f"  ・検出ドリフト : X(c)={drift_c:+.3f}m, Y(r)={drift_r:+.3f}m (総ズレ: {drift_total:.3f}m)")
+        print(f"  ・出力ファイル : {output_filepath}")
+
+        return {
+            "output_filepath": output_filepath,
+            "total_rows": len(corrected_rows),
+            "drift_x": drift_c,
+            "drift_y": drift_r,
+            "drift_total": drift_total
+        }
+
+
