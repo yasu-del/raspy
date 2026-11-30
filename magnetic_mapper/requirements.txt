@@ -3,3 +3,4 @@
 numpy                          # 数値計算
 matplotlib                     # 可視化
 pandas                         # データ記録・CSV操作
+opencv-contrib-python          # カメラ映像取得・ArUcoマーカー検出
