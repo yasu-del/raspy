@@ -44,17 +44,10 @@ class PositionTracker:
         # 前回の update_position() 呼び出し時刻
         self._last_time = None
 
-<<<<<<< Updated upstream
-        # 静止判定の閾値 [m/s^2]
-        # 加速度のノルム（大きさ）がこの値以下のとき、センサーは静止していると見なし
-        # 速度を 0 にリセットする（ドリフト誤差の蓄積を軽減するため）
-        self.zero_velocity_threshold = 0.12
-=======
         # 静止判定閾値とダンピング
         self.zero_velocity_threshold = zero_velocity_threshold
         self.damping_factor = damping_factor
         self._still_frames = 0
->>>>>>> Stashed changes
 
     def update_position(self, accel, quaternion, timestamp=None):
         """加速度とクォータニオンから位置を更新し、現在の推定座標を返す。
@@ -110,22 +103,9 @@ class PositionTracker:
         dv_y = (self._prev_world_acc[1] + world_accel[1]) * 0.5 * dt
         dv_z = (self._prev_world_acc[2] + world_accel[2]) * 0.5 * dt
 
-<<<<<<< Updated upstream
-        # ★★★ ここに2行追加！速度の減衰（摩擦）を入れる ★★★
-        DAMPING = 0.90  # 毎フレーム10%ずつ速度をブレーキする
-        self._vel_x *= DAMPING
-        self._vel_y *= DAMPING
-        self._vel_z *= DAMPING
-
-        # ステップ4: 速度を積分して位置を更新する
-        self.pos_x += self._vel_x * dt
-        self.pos_y += self._vel_y * dt
-        self.pos_z += self._vel_z * dt
-=======
         prev_vx = self._vel_x
         prev_vy = self._vel_y
         prev_vz = self._vel_z
->>>>>>> Stashed changes
 
         self._vel_x = (self._vel_x + dv_x) * self.damping_factor
         self._vel_y = (self._vel_y + dv_y) * self.damping_factor
