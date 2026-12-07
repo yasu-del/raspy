@@ -37,6 +37,13 @@ if SRC_DIR not in sys.path:
 from recorder import DataRecorder
 from tracker import PositionTracker, BackgroundPositionTracker
 
+# カメラトラッカーモジュールのインポート判定
+try:
+    from camera_tracker import BackgroundCameraTracker
+    CAMERA_TRACKER_AVAILABLE = True
+except (ImportError, RuntimeError):
+    CAMERA_TRACKER_AVAILABLE = False
+
 # センサーモジュールのインポート判定
 try:
     from sensor import BNO055Sensor
@@ -358,6 +365,7 @@ def run_record(output=DEFAULT_CSV_PATH,
     # トラッカーの初期化
     # trackerモードかつ実機センサーがある場合、50Hzのバックグラウンドスレッドで高精度追跡
     bg_tracker = None
+    bg_camera = None
     if tracking_mode == "tracker":
         if not use_mock and sensor is not None:
             bg_tracker = BackgroundPositionTracker(sensor, sample_rate_hz=50)
@@ -365,6 +373,17 @@ def run_record(output=DEFAULT_CSV_PATH,
             print("  ・トラッキングエンジン: 50Hz 高速バックグラウンド追跡スレッド稼働中")
         else:
             simple_tracker = PositionTracker()
+    elif tracking_mode == "camera":
+        if not CAMERA_TRACKER_AVAILABLE:
+            print("[エラー] camera_tracker (OpenCV) が利用できないため、カメラ追跡を開始できません。")
+            return
+        try:
+            bg_camera = BackgroundCameraTracker(camera_id=0, marker_id=0, marker_size=0.04)
+            bg_camera.start()
+            print("  ・トラッキングエンジン: USBカメラ + ArUcoマーカー追跡スレッド稼働中")
+        except Exception as e:
+            print(f"[エラー] USBカメラの起動に失敗しました: {e}")
+            return
     else:
         simple_tracker = PositionTracker()
 
@@ -434,6 +453,11 @@ def run_record(output=DEFAULT_CSV_PATH,
                         pos = bg_tracker.get_position()
                     else:
                         pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
+                elif tracking_mode == "camera":
+                    if bg_camera:
+                        pos = bg_camera.get_position()
+                    else:
+                        pos = (0.0, 0.0, 0.0)
                 else:  # grid
                     pos = (cur_c, cur_r, 0.0)
 
@@ -476,6 +500,8 @@ def run_record(output=DEFAULT_CSV_PATH,
     finally:
         if bg_tracker:
             bg_tracker.stop()
+        if bg_camera:
+            bg_camera.stop()
         recorder.flush()
         print("\n\n" + "-" * 60)
         print("--- 記録を停止しました ---")
@@ -580,8 +606,9 @@ def run_interactive_menu():
             print("  a. 慣性航法 (50Hz高速バックグラウンド追跡)")
             print("  b. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
             print("  c. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
-            t_choice = input("選択 [a/b/c] (デフォルト: c): ").strip().lower()
-            mode_map = {"a": "tracker", "b": "grid", "c": "manual"}
+            print("  d. カメラ追跡 (USBカメラ + ArUcoマーカー)")
+            t_choice = input("選択 [a/b/c/d] (デフォルト: c): ").strip().lower()
+            mode_map = {"a": "tracker", "b": "grid", "c": "manual", "d": "camera"}
             t_mode = mode_map.get(t_choice, "manual")
 
             run_record(tracking_mode=t_mode)
@@ -632,7 +659,7 @@ def main():
     # record サブコマンド
     p_record = subparsers.add_parser("record", help="磁気データ測定・記録")
     p_record.add_argument("-o", "--output", default=DEFAULT_CSV_PATH, help=f"出力CSVファイルパス (デフォルト: {DEFAULT_CSV_PATH})")
-    p_record.add_argument("-t", "--tracking", choices=["tracker", "grid", "manual"], default="manual", help="位置トラッキング方式 (推奨: manual または grid)")
+    p_record.add_argument("-t", "--tracking", choices=["tracker", "grid", "manual", "camera"], default="manual", help="位置トラッキング方式 (推奨: manual, grid, camera)")
     p_record.add_argument("-s", "--samples", type=int, default=DEFAULT_SAMPLES_PER_CELL, help=f"1測定点あたりのサンプル数 (デフォルト: {DEFAULT_SAMPLES_PER_CELL})")
     p_record.add_argument("-i", "--interval", type=float, default=DEFAULT_STEP_INTERVAL, help="測定ループ周期 [秒]")
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
