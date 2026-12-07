@@ -221,15 +221,16 @@ def test_update_position_with_frame():
 
     print(f"  (参考) 検出位置: X={pos2[0]:.4f}m, Y={pos2[1]:.4f}m, Z={pos2[2]:.4f}m")
 
-    # --- テスト3c: マーカーを下に10cm (200px) 移動 ---
+    # --- テスト3c: マーカーを下に8cm (160px) 移動 ---
+    # ※ 画像下端(480px)に余白を残すため、cy=400 (下端440px) に配置
     frame_down = generate_aruco_marker_image(
         marker_id=0, marker_px=marker_px,
-        image_size=(image_w, image_h), center=(320, 240 + 200)
+        image_size=(image_w, image_h), center=(320, 240 + 160)
     )
     pos3 = tracker.update_position(frame=frame_down, timestamp=3.0)
 
-    assert_near(pos3[0], 0.0, 0.01, "下に10cm移動時のX座標 ≈ 0m")
-    assert_near(pos3[1], 0.13, 0.01, "下に10cm移動時のY座標 ≈ +0.10 + 0.03 = +0.13m")
+    assert_near(pos3[0], 0.0, 0.01, "下に8cm移動時のX座標 ≈ 0m")
+    assert_near(pos3[1], 0.11, 0.01, "下に8cm移動時のY座標 ≈ +0.08 + 0.03 = +0.11m")
 
     print(f"  (参考) 検出位置: X={pos3[0]:.4f}m, Y={pos3[1]:.4f}m, Z={pos3[2]:.4f}m")
 
