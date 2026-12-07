@@ -6,15 +6,17 @@ from datetime import datetime
 
 class DataRecorder:
     """磁気マッピングデータ記録・誤差低減フィルタリングクラス。
-    
-    リアルタイム記録時の各種ノイズ低減フィルタ（外れ値・レンジ異常判定、
-    EMA平滑化、同一セル加重平均＆重複排除、スパイクノイズ除去など）および
-    CSV出力・後処理機能を提供します。
+
+    リアルタイム記録時の各種ノイズ低減フィルタ（適応的外れ値・レンジ異常判定、
+    EMA平滑化、同一セル加重平均＆重複排除、スパイクノイズ除去、安全なアトミック書き込み）
+    および CSV出力・後処理機能を提供します。
     """
     # 信頼フラグ判定に使うデフォルト閾値 [μT]
     RELIABLE_STD_THRESHOLD = 3.0
-    DEFAULT_SPIKE_THRESHOLD = 150.0  # 突発的な飛び値（スパイク）判定閾値 [μT]
-    DEFAULT_MAX_RANGE_THRESHOLD = 20.0  # サンプル内 (max - min) の許容上限 [μT]
+    DEFAULT_SPIKE_THRESHOLD = 150.0      # 突発的な飛び値（スパイク）判定閾値 [μT]
+    DEFAULT_MAX_RANGE_THRESHOLD = 20.0   # サンプル内 (max - min) の許容上限 [μT]
+    DEFAULT_RELATIVE_STD_RATIO = 0.05    # 強磁場対応: 磁束密度に対する標準偏差の相対許容率 (5%)
+    DEFAULT_RELATIVE_RANGE_RATIO = 0.15  # 強磁場対応: 磁束密度に対するレンジの相対許容率 (15%)
     CSV_HEADER = [
         'r', 'c',
         'bx', 'by', 'bz', 'b_total',
@@ -28,8 +30,8 @@ class DataRecorder:
     ]
 
     def __init__(self, filename=None, buffer_size=1, on_record_callback=None,
-                 reliable_std_threshold=3.0,
-                 filter_unreliable=True,
+                 reliable_std_threshold=RELIABLE_STD_THRESHOLD,
+                 filter_unreliable=False,
                  enable_ema=True,
                  ema_alpha=0.7,
                  ema_pos_threshold=0.05,
@@ -37,22 +39,27 @@ class DataRecorder:
                  cell_resolution=0.05,
                  deduplicate_csv_rows=True,
                  spike_threshold=DEFAULT_SPIKE_THRESHOLD,
-                 max_range_threshold=DEFAULT_MAX_RANGE_THRESHOLD):
+                 max_range_threshold=DEFAULT_MAX_RANGE_THRESHOLD,
+                 relative_std_ratio=DEFAULT_RELATIVE_STD_RATIO,
+                 relative_range_ratio=DEFAULT_RELATIVE_RANGE_RATIO):
         """
         Args:
             filename               : 出力CSVファイルパス。省略時は data/recorded_data.csv。
             buffer_size            : バッファサイズ（1なら即時ファイル書き込み）。
             on_record_callback     : リアルタイム処理用の通知コールバック関数。
-            reliable_std_threshold : 信頼できるとみなす標準偏差の上限値 [μT]（デフォルト: 3.0）。
-            filter_unreliable      : Trueの場合、信頼性の低いデータ(is_reliable=0)をCSVに書き込まずスキップ（デフォルト: True）。
-            enable_ema             : Trueの場合、同一位置近辺での指数移動平均(EMA)フィルタを適用してノイズ低減（デフォルト: True）。
+            reliable_std_threshold : 信頼できるとみなす標準偏差の下限閾値 [μT]（デフォルト: 3.0）。
+            filter_unreliable      : Trueの場合、信頼性の低いデータ(is_reliable=0)を一切記録せずスキップ。
+                                     False(デフォルト)の場合は記録欠損を防ぎつつ、良質データがあれば上書き保護・差し替えを行う。
+            enable_ema             : Trueの場合、セル統合無効時や移動微小時に指数移動平均(EMA)を適用（デフォルト: True）。
             ema_alpha              : EMAの平滑化係数 (0.0 < alpha <= 1.0)。小さいほど滑らかになる。
-            ema_pos_threshold      : EMAを適用する最大移動距離 [m]（デフォルト: 0.05m。別座標へ移動した際の値混入を防止）。
+            ema_pos_threshold      : EMAを適用する最大移動距離 [m]（デフォルト: 0.05m）。
             enable_cell_merging    : Trueの場合、同一グリッド座標(r, c)の重複測定を加重平均して統合（デフォルト: True）。
-            cell_resolution        : 同一セル判定に使う座標丸め解像度 [m]（デフォルト: 0.05m。微小な位置ブレを吸収）。
+            cell_resolution        : 同一セル判定に使う座標丸め解像度 [m]（デフォルト: 0.05m）。
             deduplicate_csv_rows   : Trueの場合、同一セル統合時にCSV上の重複行を残さず最新1行へ更新（デフォルト: True）。
-            spike_threshold        : 直前測定値からの急激な変化量 [μT] をスパイク（外れ値）として検知する閾値。
-            max_range_threshold    : サンプル内 (max - min) の許容上限 [μT]。これを超える外れ値混入を検知（Noneで無効）。
+            spike_threshold        : 直前測定値からの急激な変化量 [μT] をスパイクとして検知する基準閾値。
+            max_range_threshold    : サンプル内 (max - min) の許容下限上限 [μT]（Noneで無効）。
+            relative_std_ratio     : 強磁場での誤除外を防ぐ標準偏差の相対許容率（例: 0.05 で |B| の5%まで許容）。
+            relative_range_ratio   : 強磁場での誤除外を防ぐレンジの相対許容率（例: 0.15 で |B| の15%まで許容）。
         """
         if filename is None:
             # このファイル(recorder.py)の位置から3階層上(raspy/)のパスを取得
@@ -79,6 +86,8 @@ class DataRecorder:
         self.deduplicate_csv_rows = deduplicate_csv_rows
         self.spike_threshold = spike_threshold
         self.max_range_threshold = max_range_threshold
+        self.relative_std_ratio = max(0.0, relative_std_ratio)
+        self.relative_range_ratio = max(0.0, relative_range_ratio)
 
         # 直前データの保持（スパイク判定・EMA平滑化用）
         self.prev_mag = None       # (bx, by, bz)
@@ -105,11 +114,13 @@ class DataRecorder:
         return round(val, 2)
 
     def _rewrite_csv(self):
-        """統合済み行リストでCSVファイルを再構成し、重複行を解消する。"""
-        with open(self.filename, mode='w', newline='', encoding='utf-8') as f:
+        """統合済み行リストでCSVファイルを安全に再構成し、重複行を解消する（アトミック置換）。"""
+        tmp_path = f"{self.filename}.tmp"
+        with open(tmp_path, mode='w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             writer.writerow(self.CSV_HEADER)
             writer.writerows(self._rows)
+        os.replace(tmp_path, self.filename)
         self.buffer.clear()
         self._dirty_rewrite = False
 
@@ -139,12 +150,13 @@ class DataRecorder:
         bx = float(mag_vector[0]) - float(offset_tare[0])
         by = float(mag_vector[1]) - float(offset_tare[1])
         bz = float(mag_vector[2]) - float(offset_tare[2])
+        bx_std, by_std, bz_std = float(mag_std[0]), float(mag_std[1]), float(mag_std[2])
 
         # ── 1. 異常値・NaN・Inf ガード ──
-        if any(math.isnan(v) or math.isinf(v) for v in (bx, by, bz, c, r)):
+        if any(math.isnan(v) or math.isinf(v) for v in (bx, by, bz, c, r, bx_std, by_std, bz_std)):
             return False
 
-        bx_std, by_std, bz_std = mag_std
+        b_total_raw = math.sqrt(bx**2 + by**2 + bz**2)
 
         # ── 2. スパイクノイズ（突発的な飛び値）の検知 ──
         pos_dist = 0.0
@@ -158,62 +170,67 @@ class DataRecorder:
                 (by - self.prev_mag[1]) ** 2 +
                 (bz - self.prev_mag[2]) ** 2
             )
-            # 位置の移動量が小さいにもかかわらず磁界が激変した場合はスパイクと判定
-            if pos_dist < 1.0 and diff_mag > self.spike_threshold:
+            prev_b_total = math.sqrt(self.prev_mag[0]**2 + self.prev_mag[1]**2 + self.prev_mag[2]**2)
+            # 強磁場領域での急峻な磁場勾配を誤検知しないよう、相対閾値と併用
+            eff_spike_thresh = max(self.spike_threshold, prev_b_total * 2.0)
+            if pos_dist < 1.0 and diff_mag > eff_spike_thresh:
                 is_spike = True
 
-        # ── 3. 厳格な信頼度判定 (is_reliable) ──
-        # フィルタ計算や履歴更新を行う前に不良データを判定し、正常値の汚染を防ぐ
+        # ── 3. 適応的かつ厳格な信頼度判定 (is_reliable) ──
+        # 地磁気帯では厳格(3.0μT)に、強磁場付近では信号規模に応じた相対誤差も考慮
+        eff_std_thresh = max(self.reliable_std_threshold, b_total_raw * self.relative_std_ratio)
         std_ok = (
-            bx_std <= self.reliable_std_threshold and
-            by_std <= self.reliable_std_threshold and
-            bz_std <= self.reliable_std_threshold
+            bx_std <= eff_std_thresh and
+            by_std <= eff_std_thresh and
+            bz_std <= eff_std_thresh
         )
 
         # サンプル内レンジ (max - min) チェック: トリム平均をすり抜ける外れ値混入を検知
         range_ok = True
         if self.max_range_threshold is not None:
+            eff_range_thresh = max(self.max_range_threshold, b_total_raw * self.relative_range_ratio)
             rx = abs(mag_max[0] - mag_min[0]) if (mag_min[0] is not None and mag_max[0] is not None) else 0.0
             ry = abs(mag_max[1] - mag_min[1]) if (mag_min[1] is not None and mag_max[1] is not None) else 0.0
             rz = abs(mag_max[2] - mag_min[2]) if (mag_min[2] is not None and mag_max[2] is not None) else 0.0
-            if max(rx, ry, rz) > self.max_range_threshold:
+            if max(rx, ry, rz) > eff_range_thresh:
                 range_ok = False
 
         sample_ok = (n_samples >= 2) or (n_samples == 1 and std_ok)
         is_reliable = int(std_ok and range_ok and sample_ok and not is_spike)
 
-        # 不良データの書き込み除外オプション（prev_mag や cell_history も更新しない）
+        # 不良データの厳格除外モード
         if self.filter_unreliable and is_reliable == 0:
             return False
 
-        # ── 4. 指数移動平均 (EMA) フィルタによる微小ジッター・ノイズ低減 ──
-        if self.enable_ema and self.prev_mag is not None and is_reliable == 1:
-            # ほぼ同一地点に留まっているときのみ平滑化を適用（別地点への移動時は値を混ぜない）
-            if pos_dist <= self.ema_pos_threshold:
-                bx = self.ema_alpha * bx + (1.0 - self.ema_alpha) * self.prev_mag[0]
-                by = self.ema_alpha * by + (1.0 - self.ema_alpha) * self.prev_mag[1]
-                bz = self.ema_alpha * bz + (1.0 - self.ema_alpha) * self.prev_mag[2]
+        cell_key = (self._snap_coord(c), self._snap_coord(r)) if self.enable_cell_merging else None
+
+        # 良質データが既に存在するセル、または既に仮記録済みのセルに後から不良データが来た場合はスキップ
+        if is_reliable == 0 and cell_key is not None:
+            if cell_key in self.cell_history or (self.deduplicate_csv_rows and cell_key in self._cell_row_idx):
+                return False
 
         # min/max が渡されていない場合は値で代用
-        bx_min = mag_min[0] if mag_min[0] is not None else bx
-        bx_max = mag_max[0] if mag_max[0] is not None else bx
-        by_min = mag_min[1] if mag_min[1] is not None else by
-        by_max = mag_max[1] if mag_max[1] is not None else by
-        bz_min = mag_min[2] if mag_min[2] is not None else bz
-        bz_max = mag_max[2] if mag_max[2] is not None else bz
+        bx_min = float(mag_min[0]) if mag_min[0] is not None else bx
+        bx_max = float(mag_max[0]) if mag_max[0] is not None else bx
+        by_min = float(mag_min[1]) if mag_min[1] is not None else by
+        by_max = float(mag_max[1]) if mag_max[1] is not None else by
+        bz_min = float(mag_min[2]) if mag_min[2] is not None else bz
+        bz_max = float(mag_max[2]) if mag_max[2] is not None else bz
 
-        # ── 5. 同一グリッドセルの加重平均（重複測定による精度向上） ──
-        cell_key = None
+        # ── 4. 同一グリッドセルの厳密な加重平均、または EMA 平滑化 ──
+        # ※ cell_merging 有効時はEMAによる初期値偏重を避け、サンプル数に基づく不偏の加重平均を行う
         is_existing_cell_update = False
         if self.enable_cell_merging and is_reliable == 1:
-            cell_key = (self._snap_coord(c), self._snap_coord(r))
             if cell_key in self.cell_history:
                 prev_entry = self.cell_history[cell_key]
-                # 加重平均: (既存平均 * 過去サンプル数 + 今回値 * 今回サンプル数) / 合計サンプル数
                 total_n = prev_entry['n'] + n_samples
                 bx = (prev_entry['bx'] * prev_entry['n'] + bx * n_samples) / total_n
                 by = (prev_entry['by'] * prev_entry['n'] + by * n_samples) / total_n
                 bz = (prev_entry['bz'] * prev_entry['n'] + bz * n_samples) / total_n
+                # 各軸の標準偏差もプール(RMS)統合して不確実性を正確に反映
+                bx_std = math.sqrt((prev_entry['bx_std']**2 * prev_entry['n'] + bx_std**2 * n_samples) / total_n)
+                by_std = math.sqrt((prev_entry['by_std']**2 * prev_entry['n'] + by_std**2 * n_samples) / total_n)
+                bz_std = math.sqrt((prev_entry['bz_std']**2 * prev_entry['n'] + bz_std**2 * n_samples) / total_n)
                 n_samples = total_n
                 bx_min = min(prev_entry['bx_min'], bx_min)
                 bx_max = max(prev_entry['bx_max'], bx_max)
@@ -221,21 +238,22 @@ class DataRecorder:
                 by_max = max(prev_entry['by_max'], by_max)
                 bz_min = min(prev_entry['bz_min'], bz_min)
                 bz_max = max(prev_entry['bz_max'], bz_max)
-                self.cell_history[cell_key] = {
-                    'bx': bx, 'by': by, 'bz': bz, 'n': total_n,
-                    'bx_min': bx_min, 'bx_max': bx_max,
-                    'by_min': by_min, 'by_max': by_max,
-                    'bz_min': bz_min, 'bz_max': bz_max
-                }
-                if self.deduplicate_csv_rows and cell_key in self._cell_row_idx:
-                    is_existing_cell_update = True
-            else:
-                self.cell_history[cell_key] = {
-                    'bx': bx, 'by': by, 'bz': bz, 'n': n_samples,
-                    'bx_min': bx_min, 'bx_max': bx_max,
-                    'by_min': by_min, 'by_max': by_max,
-                    'bz_min': bz_min, 'bz_max': bz_max
-                }
+
+            self.cell_history[cell_key] = {
+                'bx': bx, 'by': by, 'bz': bz, 'n': n_samples,
+                'bx_std': bx_std, 'by_std': by_std, 'bz_std': bz_std,
+                'bx_min': bx_min, 'bx_max': bx_max,
+                'by_min': by_min, 'by_max': by_max,
+                'bz_min': bz_min, 'bz_max': bz_max
+            }
+            if self.deduplicate_csv_rows and cell_key in self._cell_row_idx:
+                is_existing_cell_update = True
+        elif self.enable_ema and self.prev_mag is not None and is_reliable == 1:
+            # セル統合を使わない連続記録時は、微小移動範囲内で EMA 平滑化を適用
+            if pos_dist <= self.ema_pos_threshold:
+                bx = self.ema_alpha * bx + (1.0 - self.ema_alpha) * self.prev_mag[0]
+                by = self.ema_alpha * by + (1.0 - self.ema_alpha) * self.prev_mag[1]
+                bz = self.ema_alpha * bz + (1.0 - self.ema_alpha) * self.prev_mag[2]
 
         # 更新された値から b_total を再計算
         b_total = math.sqrt(bx**2 + by**2 + bz**2)
@@ -298,15 +316,19 @@ class DataRecorder:
     def clean_csv(input_filepath, output_filepath=None,
                   remove_unreliable=True,
                   deduplicate_cells=True,
-                  max_std_threshold=3.0):
+                  max_std_threshold=RELIABLE_STD_THRESHOLD,
+                  relative_std_ratio=DEFAULT_RELATIVE_STD_RATIO,
+                  reject_cell_outliers=True):
         """既存のCSVファイルから誤差の大きいデータを除去・統合してクリーンなCSVを生成する後処理関数。
 
         Args:
-            input_filepath    : 入力元CSVパス。
-            output_filepath   : 出力先CSVパス（省略時は input_filepath + '_clean.csv'）。
-            remove_unreliable : Trueの場合、is_reliable=0 の行を除外。
-            deduplicate_cells : Trueの場合、同一 (r, c) セルの重複測定を平均化。
-            max_std_threshold : 許容する最大標準偏差 [μT]。これを超える行は除外。
+            input_filepath       : 入力元CSVパス。
+            output_filepath      : 出力先CSVパス（省略時は input_filepath + '_clean.csv'）。
+            remove_unreliable    : Trueの場合、is_reliable=0 の行を除外。
+            deduplicate_cells    : Trueの場合、同一 (r, c) セルの重複測定を平均化。
+            max_std_threshold    : 許容する標準偏差の下限上限 [μT]。
+            relative_std_ratio   : 強磁場領域での標準偏差相対許容率（|B| に対する割合）。
+            reject_cell_outliers : Trueの場合、同一セルに3件以上ある際に中央値から大きく外れた測定回を除外。
 
         Returns:
             str: 生成されたクリーンCSVのパス
@@ -318,7 +340,7 @@ class DataRecorder:
             base, ext = os.path.splitext(input_filepath)
             output_filepath = f"{base}_clean{ext}"
 
-        cell_data = {}  # {(r, c): [rows]}
+        cell_data = {}  # {(r, c): [entries]}
         valid_rows = []
         header = None
 
@@ -342,10 +364,14 @@ class DataRecorder:
                     bz_std = float(row[9])
                     is_rel = int(row[16])
 
-                    # 誤差フィルター判定
+                    if any(math.isnan(v) or math.isinf(v) for v in (r, c, bx, by, bz, b_tot)):
+                        continue
+
+                    # 誤差フィルター判定（強磁場領域では相対誤差も許容）
                     if remove_unreliable and is_rel == 0:
                         continue
-                    if max(bx_std, by_std, bz_std) > max_std_threshold:
+                    eff_std_limit = max(max_std_threshold, b_tot * max(0.0, relative_std_ratio))
+                    if max(bx_std, by_std, bz_std) > eff_std_limit:
                         continue
 
                     key = (round(r, 2), round(c, 2))
@@ -360,8 +386,20 @@ class DataRecorder:
                     continue
 
         if deduplicate_cells:
-            # 重複セルの平均化
+            # 重複セルのロバスト加重平均化
             for (r, c), entries in cell_data.items():
+                if len(entries) >= 3 and reject_cell_outliers:
+                    # 各軸の中央値を算出し、中央値からの距離が極端な外れ値を除外
+                    med_x = sorted(e[0] for e in entries)[len(entries) // 2]
+                    med_y = sorted(e[1] for e in entries)[len(entries) // 2]
+                    med_z = sorted(e[2] for e in entries)[len(entries) // 2]
+                    dists = [math.sqrt((e[0] - med_x)**2 + (e[1] - med_y)**2 + (e[2] - med_z)**2) for e in entries]
+                    med_dist = sorted(dists)[len(dists) // 2]
+                    outlier_limit = max(10.0, med_dist * 3.0)
+                    filtered = [e for e, d in zip(entries, dists) if d <= outlier_limit]
+                    if filtered:
+                        entries = filtered
+
                 if len(entries) == 1:
                     valid_rows.append(entries[0][4])
                 else:
