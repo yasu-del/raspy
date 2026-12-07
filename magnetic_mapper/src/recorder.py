@@ -16,10 +16,10 @@ class DataRecorder:
 
     def __init__(self, filename=None, buffer_size=1, on_record_callback=None,
                  reliable_std_threshold=3.0,
-                 filter_unreliable=False,
-                 enable_ema=False,
+                 filter_unreliable=True,
+                 enable_ema=True,
                  ema_alpha=0.7,
-                 enable_cell_merging=False,
+                 enable_cell_merging=True,
                  spike_threshold=DEFAULT_SPIKE_THRESHOLD):
         """
         Args:
@@ -27,10 +27,10 @@ class DataRecorder:
             buffer_size            : バッファサイズ（1なら即時ファイル書き込み）。
             on_record_callback     : リアルタイム処理用の通知コールバック関数。
             reliable_std_threshold : 信頼できるとみなす標準偏差の上限値 [μT]（デフォルト: 3.0）。
-            filter_unreliable      : Trueの場合、信頼性の低いデータ(is_reliable=0)をCSVに書き込まずスキップ。
-            enable_ema             : Trueの場合、同一位置近辺での指数移動平均(EMA)フィルタを適用してノイズ低減。
+            filter_unreliable      : Trueの場合、信頼性の低いデータ(is_reliable=0)をCSVに書き込まずスキップ（デフォルト: True）。
+            enable_ema             : Trueの場合、同一位置近辺での指数移動平均(EMA)フィルタを適用してノイズ低減（デフォルト: True）。
             ema_alpha              : EMAの平滑化係数 (0.0 < alpha <= 1.0)。小さいほど滑らかになる。
-            enable_cell_merging    : Trueの場合、同一グリッド座標(r, c)の重複測定を加重平均して統合。
+            enable_cell_merging    : Trueの場合、同一グリッド座標(r, c)の重複測定を加重平均して統合（デフォルト: True）。
             spike_threshold        : 直前測定値からの急激な変化量 [μT] をスパイク（外れ値）として検知する閾値。
         """
         if filename is None:
@@ -114,6 +114,10 @@ class DataRecorder:
         bx_std, by_std, bz_std = mag_std
 
         # ── 2. スパイクノイズ（突発的な飛び値）の検知 ──
+        pos_dist = 0.0
+        if self.prev_pos is not None:
+            pos_dist = math.sqrt((c - self.prev_pos[0]) ** 2 + (r - self.prev_pos[1]) ** 2)
+
         is_spike = False
         if self.prev_mag is not None and self.spike_threshold is not None:
             diff_mag = math.sqrt(
@@ -122,27 +126,33 @@ class DataRecorder:
                 (bz - self.prev_mag[2]) ** 2
             )
             # 位置の移動量が小さいにもかかわらず磁界が激変した場合はスパイクと判定
-            pos_dist = 0.0
-            if self.prev_pos is not None:
-                pos_dist = math.sqrt((c - self.prev_pos[0]) ** 2 + (r - self.prev_pos[1]) ** 2)
-
             if pos_dist < 1.0 and diff_mag > self.spike_threshold:
                 is_spike = True
 
-        # ── 3. 指数移動平均 (EMA) フィルタによる微小ジッター・ノイズ低減 ──
-        if self.enable_ema and self.prev_mag is not None and not is_spike:
-            # 静止または微小移動時のみ平滑化を適用（急激な移動時は追従性を保つ）
-            pos_dist = 0.0
-            if self.prev_pos is not None:
-                pos_dist = math.sqrt((c - self.prev_pos[0]) ** 2 + (r - self.prev_pos[1]) ** 2)
+        # ── 3. 厳格な信頼度判定 (is_reliable) ──
+        # フィルタ計算や履歴更新を行う前に不良データを判定し、正常値の汚染を防ぐ
+        std_ok = (
+            bx_std <= self.reliable_std_threshold and
+            by_std <= self.reliable_std_threshold and
+            bz_std <= self.reliable_std_threshold
+        )
+        sample_ok = (n_samples >= 2) or (n_samples == 1 and std_ok)
+        is_reliable = int(std_ok and sample_ok and not is_spike)
 
+        # 不良データの書き込み除外オプション（prev_mag や cell_history も更新しない）
+        if self.filter_unreliable and is_reliable == 0:
+            return False
+
+        # ── 4. 指数移動平均 (EMA) フィルタによる微小ジッター・ノイズ低減 ──
+        if self.enable_ema and self.prev_mag is not None and is_reliable == 1:
+            # 静止または微小移動時のみ平滑化を適用（急激な移動時は追従性を保つ）
             if pos_dist < 0.5:
                 bx = self.ema_alpha * bx + (1.0 - self.ema_alpha) * self.prev_mag[0]
                 by = self.ema_alpha * by + (1.0 - self.ema_alpha) * self.prev_mag[1]
                 bz = self.ema_alpha * bz + (1.0 - self.ema_alpha) * self.prev_mag[2]
 
-        # ── 4. 同一グリッドセルの加重平均（重複測定による精度向上） ──
-        if self.enable_cell_merging:
+        # ── 5. 同一グリッドセルの加重平均（重複測定による精度向上） ──
+        if self.enable_cell_merging and is_reliable == 1:
             cell_key = (round(c, 2), round(r, 2))
             if cell_key in self.cell_history:
                 prev_entry = self.cell_history[cell_key]
@@ -159,9 +169,10 @@ class DataRecorder:
         # 更新された値から b_total を再計算
         b_total = math.sqrt(bx**2 + by**2 + bz**2)
 
-        # 直前値の更新
-        self.prev_mag = (bx, by, bz)
-        self.prev_pos = (c, r)
+        # 信頼できるデータの場合のみ直前値を更新（不良データによる次フレームへの影響を防ぐ）
+        if is_reliable == 1:
+            self.prev_mag = (bx, by, bz)
+            self.prev_pos = (c, r)
 
         # min/max が渡されていない場合は値で代用
         bx_min = mag_min[0] if mag_min[0] is not None else bx
@@ -170,24 +181,6 @@ class DataRecorder:
         by_max = mag_max[1] if mag_max[1] is not None else by
         bz_min = mag_min[2] if mag_min[2] is not None else bz
         bz_max = mag_max[2] if mag_max[2] is not None else bz
-
-        # ── 5. 厳格な信頼度判定 (is_reliable) ──
-        # 条件:
-        #   - 各軸の標準偏差が閾値以下
-        #   - 突発的スパイクでない
-        #   - サンプル数が1より多い（1サンプルの場合はブレの判定ができないため警告フラグ0とする）
-        std_ok = (
-            bx_std <= self.reliable_std_threshold and
-            by_std <= self.reliable_std_threshold and
-            bz_std <= self.reliable_std_threshold
-        )
-        sample_ok = (n_samples >= 2) or (n_samples == 1 and std_ok)
-
-        is_reliable = int(std_ok and sample_ok and not is_spike)
-
-        # 不良データの書き込み除外オプション
-        if self.filter_unreliable and is_reliable == 0:
-            return False
 
         row = [
             r, c,
