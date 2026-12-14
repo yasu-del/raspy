@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Magnetic Field Mapper - Raspberry Pi メイン制御プログラム (main_2.py)
+Magnetic Field Mapper - Raspberry Pi メイン制御プログラム (main_3.py)
 
 統合モジュール:
   - tracker2_3.py   : PDR（歩行者デッドレコニング）＋スムージング位置推定 [メイン]
@@ -33,14 +33,7 @@ from tracker2_3 import (
     BackgroundPositionTracker as PdrBackgroundTracker,
 )
 
-# カメラトラッカーモジュールのインポート判定
-try:
-    from camera_tracker import BackgroundCameraTracker
-    CAMERA_TRACKER_AVAILABLE = True
-except (ImportError, RuntimeError):
-    CAMERA_TRACKER_AVAILABLE = False
-
-# センサーモジュールのインポート判定
+# 2. データ記録モジュール (recorder_2.py 優先、なければ recorder.py)
 try:
     from recorder_2 import DataRecorder
 except ImportError:
@@ -297,58 +290,80 @@ def run_tare(sensor=None, use_mock=False):
 # サブコマンド 2: リアルタイムモニター (monitor)
 # ==============================================================================
 def run_monitor(sensor=None, tracking_mode="pdr", use_mock=False,
-                step_length=DEFAULT_STEP_LENGTH, step_threshold=DEFAULT_STEP_THRESHOLD):
-    """現在のセンサー値とトラッカー位置（歩数・座標）をリアルタイムにターミナル表示"""
+                step_length=DEFAULT_STEP_LENGTH, step_threshold=DEFAULT_STEP_THRESHOLD,
+                camera_id=0, marker_id=0, marker_size=0.04, marker_offset_y=0.03):
+    """現在のセンサー値とトラッカー位置（歩数・座標・カメラ）をリアルタイムにターミナル表示"""
     print("\n" + "=" * 60)
-    print(f"   BNO055 リアルタイム・センサーモニター [方式: {tracking_mode}]")
+    print(f"   リアルタイム・センサーモニター [方式: {tracking_mode}]")
     print("=" * 60)
     print("終了するには Ctrl+C を押してください。\n")
 
     if not use_mock and sensor is None:
         sensor = initialize_sensor()
         if sensor is None:
-            print("[情報] センサー実機が見つからないため、モック表示に切り替えます。")
-            use_mock = True
+            print("[情報] BNO055実機が見つからないため、磁気値はモック表示に切り替えます。")
 
-    if tracking_mode == "integral" and INTEGRAL_AVAILABLE:
-        tracker = IntegralPositionTracker()
+    cam_tracker = None
+    imu_tracker = None
+
+    if tracking_mode == "camera":
+        if not CAMERA_AVAILABLE:
+            print("[エラー] camera_tracker (OpenCV) が利用できないため、camera モードを使用できません。")
+            return
+        try:
+            cam_tracker = CameraPositionTracker(
+                camera_id=camera_id,
+                marker_id=marker_id,
+                marker_size=marker_size,
+                marker_offset_y=marker_offset_y
+            )
+            cam_tracker.start()
+            ans = input("現在のマーカー位置を原点 (0, 0) にセットしますか？ [Y/n]: ").strip().lower()
+            if ans in ("", "y", "yes"):
+                time.sleep(0.2)
+                cam_tracker.set_origin_to_current()
+        except Exception as e:
+            print(f"[エラー] カメラ起動に失敗しました: {e}")
+            return
+    elif tracking_mode == "integral" and INTEGRAL_AVAILABLE:
+        imu_tracker = IntegralPositionTracker()
     else:
-        tracker = PdrPositionTracker(step_length=step_length, step_threshold=step_threshold)
+        imu_tracker = PdrPositionTracker(step_length=step_length, step_threshold=step_threshold)
 
     try:
         while True:
             if not use_mock and sensor is not None:
                 mag = sensor.read_magnetic_vector()
-                acc = sensor.read_linear_acceleration()
-                quat = sensor.read_quaternion()
                 calib = sensor.get_calibration_status()
-                pos = tracker.update_position(acc, quat)
-
                 bx = (mag[0] - GLOBAL_TARE_OFFSET[0]) if mag else 0.0
                 by = (mag[1] - GLOBAL_TARE_OFFSET[1]) if mag else 0.0
                 bz = (mag[2] - GLOBAL_TARE_OFFSET[2]) if mag else 0.0
                 b_total = math.sqrt(bx**2 + by**2 + bz**2)
-
-                ax = acc[0] if acc else 0.0
-                ay = acc[1] if acc else 0.0
-                az = acc[2] if acc else 0.0
-
                 calib_str = f"S:{calib[0]} G:{calib[1]} A:{calib[2]} M:{calib[3]}"
             else:
                 bx = 20.0 + random.uniform(-1, 1) - GLOBAL_TARE_OFFSET[0]
                 by = 10.0 + random.uniform(-1, 1) - GLOBAL_TARE_OFFSET[1]
                 bz = -30.0 + random.uniform(-1, 1) - GLOBAL_TARE_OFFSET[2]
                 b_total = math.sqrt(bx**2 + by**2 + bz**2)
-                ax, ay, az = 0.0, 0.0, 0.0
-                pos = (0.0, 0.0, 0.0)
                 calib_str = "MOCK"
 
-            step_str = f"[Step] {tracker.step_count:3d}歩 | " if hasattr(tracker, "step_count") else ""
+            if tracking_mode == "camera" and cam_tracker is not None:
+                pos = cam_tracker.update_position()
+                det_str = "検出中" if cam_tracker.is_detected() else "未検出"
+                extra_str = f"[Cam:{det_str}] | "
+            else:
+                if not use_mock and sensor is not None:
+                    acc = sensor.read_linear_acceleration()
+                    quat = sensor.read_quaternion()
+                    pos = imu_tracker.update_position(acc, quat)
+                else:
+                    pos = (0.0, 0.0, 0.0)
+                extra_str = f"[Step] {imu_tracker.step_count:3d}歩 | " if hasattr(imu_tracker, "step_count") else ""
+
             line = (
                 f"\r[Mag] {b_total:6.1f} uT (X:{bx:5.1f}, Y:{by:5.1f}, Z:{bz:5.1f}) | "
-                f"{step_str}"
-                f"[Pos] ({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f})m | "
-                f"[Acc] ({ax:4.1f}, {ay:4.1f}, {az:4.1f}) | "
+                f"{extra_str}"
+                f"[Pos] ({pos[0]:6.3f}, {pos[1]:6.3f}, {pos[2]:5.2f})m | "
                 f"[{calib_str}]"
             )
             sys.stdout.write(line)
@@ -357,6 +372,9 @@ def run_monitor(sensor=None, tracking_mode="pdr", use_mock=False,
 
     except KeyboardInterrupt:
         print("\n\nモニターを終了しました。")
+    finally:
+        if cam_tracker is not None:
+            cam_tracker.release()
 
 
 # ==============================================================================
@@ -371,6 +389,11 @@ def run_record(output=DEFAULT_CSV_PATH,
                grid_rows=DEFAULT_GRID_ROWS,
                step_length=DEFAULT_STEP_LENGTH,
                step_threshold=DEFAULT_STEP_THRESHOLD,
+               camera_id=0,
+               marker_id=0,
+               marker_size=0.04,
+               marker_offset_y=0.03,
+               skip_undetected=False,
                use_mock=False,
                tare=False,
                loop_closure=False):
@@ -387,25 +410,22 @@ def run_record(output=DEFAULT_CSV_PATH,
     if not use_mock:
         sensor = initialize_sensor(mode="NDOF_FMC_OFF")
         if sensor is None:
-            print("[警告] センサー実機が見つからないため、モックデータで記録します。")
+            print("[警告] センサー実機が見つからないため、磁気データはモック値で記録します。")
             use_mock = True
 
-    # ゼロ点補正の確認
     if tare:
         run_tare(sensor=sensor, use_mock=use_mock)
 
-    # センサーキャリブレーション状態の事前確認
     if not use_mock and sensor is not None:
         calib = sensor.get_calibration_status()
         if calib[3] < 2:
             print(f"[注意] 磁気センサーのキャリブレーション状態が低いです (Mag: {calib[3]}/3)。")
-            print("       測定精度を高めるため、事前に 'python main_2.py calibrate' で")
+            print("       測定精度を高めるため、事前に 'python3 main_3.py calibrate' で")
             print("       センサーを8の字に動かして校正することを強く推奨します。\n")
 
     # トラッカーの初期化
     bg_tracker = None
-    bg_camera = None
-    if tracking_mode == "tracker":
+    if tracking_mode == "pdr":
         if not use_mock and sensor is not None:
             bg_tracker = PdrBackgroundTracker(
                 sensor,
@@ -416,20 +436,40 @@ def run_record(output=DEFAULT_CSV_PATH,
             bg_tracker.start()
             print(f"  ・トラッキングエンジン: PDR歩行推定 (tracker2_3.py / 50Hz / 歩幅:{step_length}m)")
         else:
-            simple_tracker = PositionTracker()
+            print("  ・トラッキングエンジン: PDR歩行モックモード")
+
+    elif tracking_mode == "integral":
+        if not INTEGRAL_AVAILABLE:
+            print("[エラー] 台形積分モジュール (tracker_2.py / tracker.py) が見つかりません。")
+            return
+        if not use_mock and sensor is not None:
+            bg_tracker = IntegralBackgroundTracker(sensor, sample_rate_hz=50)
+            bg_tracker.start()
+            print("  ・トラッキングエンジン: 台形積分・慣性航法 (50Hzバックグラウンド)")
+        else:
+            print("  ・トラッキングエンジン: 台形積分モックモード")
+
     elif tracking_mode == "camera":
-        if not CAMERA_TRACKER_AVAILABLE:
-            print("[エラー] camera_tracker (OpenCV) が利用できないため、カメラ追跡を開始できません。")
+        if not CAMERA_AVAILABLE:
+            print("[エラー] カメラモジュール (camera_tracker.py / OpenCV) が利用できません。")
             return
         try:
-            bg_camera = BackgroundCameraTracker(camera_id=0, marker_id=0, marker_size=0.04)
-            bg_camera.start()
-            print("  ・トラッキングエンジン: USBカメラ + ArUcoマーカー追跡スレッド稼働中")
+            bg_tracker = BackgroundCameraTracker(
+                camera_id=camera_id,
+                marker_id=marker_id,
+                marker_size=marker_size,
+                marker_offset_y=marker_offset_y,
+                sample_rate_hz=30
+            )
+            bg_tracker.start()
+            print(f"  ・トラッキングエンジン: USBカメラ＋ArUcoマーカー追跡 (30Hz / ID={marker_id})")
+            ans = input("  -> 現在のマーカー位置を原点 (0, 0) にセットしますか？ [Y/n]: ").strip().lower()
+            if ans in ("", "y", "yes"):
+                time.sleep(0.2)
+                bg_tracker.set_origin_to_current()
         except Exception as e:
             print(f"[エラー] USBカメラの起動に失敗しました: {e}")
             return
-    else:
-        simple_tracker = PositionTracker()
 
     recorder = DataRecorder(filename=output)
 
@@ -490,16 +530,19 @@ def run_record(output=DEFAULT_CSV_PATH,
         else:
             # 連続自動取得ループ (pdr / integral / camera / grid)
             while True:
-                if tracking_mode in ("pdr", "integral", "camera"):
+                if tracking_mode == "camera" and bg_tracker:
+                    if skip_undetected and not bg_tracker.is_detected():
+                        sys.stdout.write("\r[待機中] ArUcoマーカー未検出のため記録をスキップ中...               ")
+                        sys.stdout.flush()
+                        time.sleep(step_interval)
+                        continue
+                    pos = bg_tracker.get_position()
+                elif tracking_mode in ("pdr", "integral"):
                     if bg_tracker:
                         pos = bg_tracker.get_position()
                     else:
-                        pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
-                elif tracking_mode == "camera":
-                    if bg_camera:
-                        pos = bg_camera.get_position()
-                    else:
-                        pos = (0.0, 0.0, 0.0)
+                        pos = (cur_c * step_length, 0.0, 0.0)
+                        cur_c += 1
                 else:  # grid
                     pos = (cur_c, cur_r, 0.0)
 
@@ -518,7 +561,6 @@ def run_record(output=DEFAULT_CSV_PATH,
                     count += 1
                     b_tot = math.sqrt(sum(v**2 for v in mag_avg))
 
-                    # PDRモードのときは歩数も表示
                     if bg_tracker and hasattr(bg_tracker, "get_step_count"):
                         step_info = f"歩数:{bg_tracker.get_step_count():3d} | "
                     elif tracking_mode == "camera" and bg_tracker and hasattr(bg_tracker, "is_detected"):
@@ -527,7 +569,7 @@ def run_record(output=DEFAULT_CSV_PATH,
                         step_info = ""
 
                     sys.stdout.write(
-                        f"\r[{count:4d}件] {step_info}Pos:({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f})m | "
+                        f"\r[{count:4d}件] {step_info}Pos:({pos[0]:6.3f}, {pos[1]:6.3f}, {pos[2]:5.2f})m | "
                         f"|B|: {b_tot:6.2f}uT (Bx:{mag_avg[0]:5.1f}, By:{mag_avg[1]:5.1f}, Bz:{mag_avg[2]:5.1f}) "
                         f"std:±{max(mag_std):4.2f} "
                     )
@@ -549,8 +591,6 @@ def run_record(output=DEFAULT_CSV_PATH,
     finally:
         if bg_tracker:
             bg_tracker.stop()
-        if bg_camera:
-            bg_camera.stop()
         recorder.flush()
         print("\n\n" + "-" * 60)
         print("--- 記録を停止しました ---")
@@ -558,7 +598,6 @@ def run_record(output=DEFAULT_CSV_PATH,
         print(f"保存先: {recorder.filename}")
         print("-" * 60)
 
-        # recorder_2.py のループ閉じ込み補正機能がある場合は終了時に案内
         if tracking_mode in ("pdr", "integral") and count >= 2 and hasattr(DataRecorder, "correct_loop_closure"):
             do_loop = loop_closure
             if not do_loop:
@@ -663,24 +702,45 @@ def run_interactive_menu():
 
         if choice == "1":
             print("\nトラッキング方式を選択してください:")
-            print("  a. 慣性航法 (50Hz高速バックグラウンド追跡)")
-            print("  b. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
-            print("  c. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
-            print("  d. カメラ追跡 (USBカメラ + ArUcoマーカー)")
-            t_choice = input("選択 [a/b/c/d] (デフォルト: c): ").strip().lower()
-            mode_map = {"a": "tracker", "b": "grid", "c": "manual", "d": "camera"}
-            t_mode = mode_map.get(t_choice, "manual")
-
+            print("  a. PDR歩行トラッキング (tracker2_3.py: 歩いて測る用・ドリフトなし)")
+            if INTEGRAL_AVAILABLE:
+                print("  b. 台形積分トラッキング (慣性航法: 台車や連続移動用)")
+            if CAMERA_AVAILABLE:
+                print("  c. カメラ＋ArUcoトラッキング (USBカメラで座標取得)")
+            print("  g. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
+            print("  m. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
+            t_choice = input("選択 [a/b/c/g/m] (デフォルト: a): ").strip().lower()
+            mode_map = {
+                "a": "pdr",
+                "b": "integral",
+                "c": "camera",
+                "g": "grid",
+                "m": "manual"
+            }
+            t_mode = mode_map.get(t_choice, "pdr")
             run_record(tracking_mode=t_mode)
+
         elif choice == "2":
             custom_path = input(f"読み込むCSVパス (空欄でデフォルト '{DEFAULT_CSV_PATH}'): ").strip()
             run_visualize(custom_path if custom_path else None)
+
         elif choice == "3":
             run_calibration()
+
         elif choice == "4":
             run_tare()
+
         elif choice == "5":
-            run_monitor()
+            print("\n使用するトラッカーを選択してください:")
+            print("  1. PDR歩行 (tracker2_3)")
+            if INTEGRAL_AVAILABLE:
+                print("  2. 台形積分 (tracker_2)")
+            if CAMERA_AVAILABLE:
+                print("  3. カメラ＋ArUco (camera_tracker)")
+            m_choice = input("選択 [1/2/3] (デフォルト: 1): ").strip()
+            m_map = {"1": "pdr", "2": "integral", "3": "camera"}
+            run_monitor(tracking_mode=m_map.get(m_choice, "pdr"))
+
         elif choice in ("6", "q", "exit"):
             print("プログラムを終了します。お疲れ様でした！")
             break
@@ -696,14 +756,12 @@ def main():
         description="Raspberry Pi 磁力線マッピングシステム (Magnetic Field Mapper)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""使用例:
-  python3 main_2.py                            # 対話メニュー起動
-  python3 main_2.py record -t pdr              # PDR歩行トラッキング (tracker2_3.py) で記録
-  python3 main_2.py record -t pdr --step-length 0.55  # 歩幅55cm指定で記録
-  python3 main_2.py record -t manual           # マニュアル測定
-  python3 main_2.py record -t grid -s 7        # グリッドモードで7サンプル測定
-  python3 main_2.py record --tare              # 事前ゼロ点補正を行ってから記録
-  python3 main_2.py calibrate                  # キャリブレーション確認とプロファイル保存
-  python3 main_2.py monitor                    # リアルタイムセンサー＆歩数モニター
+  python3 main_3.py                            # 対話メニュー起動
+  python3 main_3.py record -t pdr              # PDR歩行トラッキング (tracker2_3.py) で記録
+  python3 main_3.py record -t pdr --step-length 0.55  # 歩幅55cm指定で記録
+  python3 main_3.py record -t camera           # USBカメラ＋ArUcoトラッキングで記録
+  python3 main_3.py record -t manual           # マニュアル測定
+  python3 main_3.py monitor -t pdr             # リアルタイムセンサー＆歩数モニター
         """
     )
 
@@ -718,13 +776,23 @@ def main():
     # record サブコマンド
     p_record = subparsers.add_parser("record", help="磁気データ測定・記録")
     p_record.add_argument("-o", "--output", default=DEFAULT_CSV_PATH, help=f"出力CSVファイルパス (デフォルト: {DEFAULT_CSV_PATH})")
-    p_record.add_argument("-t", "--tracking", choices=["tracker", "grid", "manual", "camera"], default="manual", help="位置トラッキング方式 (推奨: manual, grid, camera)")
+    p_record.add_argument(
+        "-t", "--tracking",
+        choices=["pdr", "tracker", "integral", "camera", "grid", "manual"],
+        default="pdr",
+        help="位置トラッキング方式 (デフォルト: pdr [tracker2_3.py])"
+    )
     p_record.add_argument("-s", "--samples", type=int, default=DEFAULT_SAMPLES_PER_CELL, help=f"1測定点あたりのサンプル数 (デフォルト: {DEFAULT_SAMPLES_PER_CELL})")
     p_record.add_argument("-i", "--interval", type=float, default=DEFAULT_STEP_INTERVAL, help="測定ループ周期 [秒]")
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
     p_record.add_argument("--step-length", type=float, default=DEFAULT_STEP_LENGTH, help=f"PDRの1歩あたりの歩幅 [m] (デフォルト: {DEFAULT_STEP_LENGTH})")
     p_record.add_argument("--step-threshold", type=float, default=DEFAULT_STEP_THRESHOLD, help=f"PDRの歩行検知加速度閾値 [m/s^2] (デフォルト: {DEFAULT_STEP_THRESHOLD})")
     p_record.add_argument("--loop-closure", action="store_true", help="記録終了時に自動でループ閉じ込みドリフト補正を実行")
+    p_record.add_argument("--camera-id", type=int, default=0, help="USBカメラのデバイスID (デフォルト: 0)")
+    p_record.add_argument("--marker-id", type=int, default=0, help="ArUcoマーカーID (デフォルト: 0)")
+    p_record.add_argument("--marker-size", type=float, default=0.04, help="ArUcoマーカーの一辺サイズ [m] (デフォルト: 0.04)")
+    p_record.add_argument("--marker-offset-y", type=float, default=0.03, help="マーカーからセンサーへのYオフセット [m] (デフォルト: 0.03)")
+    p_record.add_argument("--skip-undetected", action="store_true", help="カメラ未検出の間はCSV記録をスキップする")
     p_record.add_argument("--cols", type=int, default=DEFAULT_GRID_COLS, help="グリッド走査時の横マス数")
     p_record.add_argument("--rows", type=int, default=DEFAULT_GRID_ROWS, help="グリッド走査時の縦マス数")
     p_record.add_argument("--tare", action="store_true", help="測定前に環境磁界のゼロ点補正を実行する")
@@ -742,9 +810,13 @@ def main():
 
     # monitor サブコマンド
     p_mon = subparsers.add_parser("monitor", help="リアルタイムセンサー値モニター")
-    p_mon.add_argument("-t", "--tracking", choices=["pdr", "integral"], default="pdr", help="使用するトラッカー方式")
+    p_mon.add_argument("-t", "--tracking", choices=["pdr", "integral", "camera"], default="pdr", help="使用するトラッカー方式")
     p_mon.add_argument("--step-length", type=float, default=DEFAULT_STEP_LENGTH, help="PDRの歩幅 [m]")
     p_mon.add_argument("--step-threshold", type=float, default=DEFAULT_STEP_THRESHOLD, help="PDRの加速度閾値 [m/s^2]")
+    p_mon.add_argument("--camera-id", type=int, default=0, help="USBカメラのデバイスID")
+    p_mon.add_argument("--marker-id", type=int, default=0, help="ArUcoマーカーID")
+    p_mon.add_argument("--marker-size", type=float, default=0.04, help="ArUcoマーカーサイズ [m]")
+    p_mon.add_argument("--marker-offset-y", type=float, default=0.03, help="Yオフセット [m]")
     p_mon.add_argument("--mock", action="store_true", help="モック値で表示")
 
     args = parser.parse_args()
@@ -761,6 +833,11 @@ def main():
             grid_rows=getattr(args, "rows", DEFAULT_GRID_ROWS),
             step_length=getattr(args, "step_length", DEFAULT_STEP_LENGTH),
             step_threshold=getattr(args, "step_threshold", DEFAULT_STEP_THRESHOLD),
+            camera_id=getattr(args, "camera_id", 0),
+            marker_id=getattr(args, "marker_id", 0),
+            marker_size=getattr(args, "marker_size", 0.04),
+            marker_offset_y=getattr(args, "marker_offset_y", 0.03),
+            skip_undetected=getattr(args, "skip_undetected", False),
             use_mock=getattr(args, "mock", False),
             tare=getattr(args, "tare", False),
             loop_closure=getattr(args, "loop_closure", False)
@@ -776,7 +853,11 @@ def main():
             tracking_mode=getattr(args, "tracking", "pdr"),
             use_mock=getattr(args, "mock", False),
             step_length=getattr(args, "step_length", DEFAULT_STEP_LENGTH),
-            step_threshold=getattr(args, "step_threshold", DEFAULT_STEP_THRESHOLD)
+            step_threshold=getattr(args, "step_threshold", DEFAULT_STEP_THRESHOLD),
+            camera_id=getattr(args, "camera_id", 0),
+            marker_id=getattr(args, "marker_id", 0),
+            marker_size=getattr(args, "marker_size", 0.04),
+            marker_offset_y=getattr(args, "marker_offset_y", 0.03)
         )
     else:
         run_interactive_menu()
