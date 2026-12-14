@@ -26,7 +26,8 @@ class DataRecorder:
         'by_min', 'by_max',
         'bz_min', 'bz_max',
         'is_reliable',
-        'timestamp'
+        'timestamp',
+        'z'
     ]
 
     def __init__(self, filename=None, buffer_size=1, on_record_callback=None,
@@ -113,6 +114,21 @@ class DataRecorder:
             return round(round(val / self.cell_resolution) * self.cell_resolution, 4)
         return round(val, 2)
 
+    @staticmethod
+    def _rotate_vector_by_quaternion(vector, quaternion):
+        """姿勢クォータニオン (w, x, y, z) でセンサー座標系のベクトルを世界座標系へ回転変換する。"""
+        w, x, y, z = float(quaternion[0]), float(quaternion[1]), float(quaternion[2]), float(quaternion[3])
+        norm = math.sqrt(w * w + x * x + y * y + z * z)
+        if norm < 1e-9:
+            return float(vector[0]), float(vector[1]), float(vector[2])
+        w, x, y, z = w / norm, x / norm, y / norm, z / norm
+
+        vx, vy, vz = float(vector[0]), float(vector[1]), float(vector[2])
+        rx = vx * (1 - 2 * (y * y + z * z)) + vy * 2 * (x * y - w * z) + vz * 2 * (x * z + w * y)
+        ry = vx * 2 * (x * y + w * z) + vy * (1 - 2 * (x * x + z * z)) + vz * 2 * (y * z - w * x)
+        rz = vx * 2 * (x * z - w * y) + vy * 2 * (y * z + w * x) + vz * (1 - 2 * (x * x + y * y))
+        return rx, ry, rz
+
     def _rewrite_csv(self):
         """統合済み行リストでCSVファイルを安全に再構成し、重複行を解消する（アトミック置換）。"""
         tmp_path = f"{self.filename}.tmp"
@@ -129,11 +145,12 @@ class DataRecorder:
                mag_std=(0.0, 0.0, 0.0),
                mag_min=(None, None, None),
                mag_max=(None, None, None),
-               offset_tare=(0.0, 0.0, 0.0)):
+               offset_tare=(0.0, 0.0, 0.0),
+               quaternion=None):
         """位置情報・磁束密度・統計情報を検証・補正して記録する。
 
         Args:
-            position   : (x, y) または (x, y, z) のタプル。c=x, r=y として記録。
+            position   : (x, y) または (x, y, z) のタプル。c=x, r=y, z=z として記録。
             mag_vector : (bx, by, bz) [μT]。複数サンプルの平均値を渡すこと。
             timestamp  : ISO形式の文字列。省略時は現在時刻を使用。
             n_samples  : 平均に使用したサンプル数。
@@ -141,19 +158,29 @@ class DataRecorder:
             mag_min    : (bx_min, by_min, bz_min) 各軸のサンプル最小値 [μT]。
             mag_max    : (bx_max, by_max, bz_max) 各軸のサンプル最大値 [μT]。
             offset_tare: (tare_x, tare_y, tare_z) 環境磁界相殺オフセット [μT]。
+            quaternion : (w, x, y, z) 姿勢クォータニオン。指定時はセンサー座標系の磁気ベクトルを
+                         世界座標系へ回転変換してからオフセット相殺・記録を行う。
         """
         if timestamp is None:
             timestamp = datetime.now().isoformat()
 
         c = float(position[0])  # pos_x
         r = float(position[1])  # pos_y
-        bx = float(mag_vector[0]) - float(offset_tare[0])
-        by = float(mag_vector[1]) - float(offset_tare[1])
-        bz = float(mag_vector[2]) - float(offset_tare[2])
+        z = float(position[2]) if len(position) >= 3 else 0.0
+
+        raw_bx, raw_by, raw_bz = float(mag_vector[0]), float(mag_vector[1]), float(mag_vector[2])
+        if quaternion is not None:
+            if any(math.isnan(float(q)) or math.isinf(float(q)) for q in quaternion):
+                return False
+            raw_bx, raw_by, raw_bz = self._rotate_vector_by_quaternion((raw_bx, raw_by, raw_bz), quaternion)
+
+        bx = raw_bx - float(offset_tare[0])
+        by = raw_by - float(offset_tare[1])
+        bz = raw_bz - float(offset_tare[2])
         bx_std, by_std, bz_std = float(mag_std[0]), float(mag_std[1]), float(mag_std[2])
 
         # ── 1. 異常値・NaN・Inf ガード ──
-        if any(math.isnan(v) or math.isinf(v) for v in (bx, by, bz, c, r, bx_std, by_std, bz_std)):
+        if any(math.isnan(v) or math.isinf(v) for v in (bx, by, bz, c, r, z, bx_std, by_std, bz_std)):
             return False
 
         b_total_raw = math.sqrt(bx**2 + by**2 + bz**2)
@@ -227,6 +254,7 @@ class DataRecorder:
                 bx = (prev_entry['bx'] * prev_entry['n'] + bx * n_samples) / total_n
                 by = (prev_entry['by'] * prev_entry['n'] + by * n_samples) / total_n
                 bz = (prev_entry['bz'] * prev_entry['n'] + bz * n_samples) / total_n
+                z = (prev_entry['z'] * prev_entry['n'] + z * n_samples) / total_n
                 # 各軸の標準偏差もプール(RMS)統合して不確実性を正確に反映
                 bx_std = math.sqrt((prev_entry['bx_std']**2 * prev_entry['n'] + bx_std**2 * n_samples) / total_n)
                 by_std = math.sqrt((prev_entry['by_std']**2 * prev_entry['n'] + by_std**2 * n_samples) / total_n)
@@ -240,7 +268,7 @@ class DataRecorder:
                 bz_max = max(prev_entry['bz_max'], bz_max)
 
             self.cell_history[cell_key] = {
-                'bx': bx, 'by': by, 'bz': bz, 'n': n_samples,
+                'bx': bx, 'by': by, 'bz': bz, 'z': z, 'n': n_samples,
                 'bx_std': bx_std, 'by_std': by_std, 'bz_std': bz_std,
                 'bx_min': bx_min, 'bx_max': bx_max,
                 'by_min': by_min, 'by_max': by_max,
@@ -264,7 +292,7 @@ class DataRecorder:
             self.prev_pos = (c, r)
 
         row = [
-            r, c,
+            round(r, 4), round(c, 4),
             round(bx, 4), round(by, 4), round(bz, 4), round(b_total, 4),
             n_samples,
             round(bx_std, 4), round(by_std, 4), round(bz_std, 4),
@@ -272,7 +300,8 @@ class DataRecorder:
             round(by_min, 4), round(by_max, 4),
             round(bz_min, 4), round(bz_max, 4),
             is_reliable,
-            timestamp
+            timestamp,
+            round(z, 4)
         ]
 
         if is_existing_cell_update:
@@ -296,6 +325,24 @@ class DataRecorder:
 
         return True
 
+    def get_latest_points(self):
+        """現在記録されている統合済みベクトル点リストをリアルタイム可視化向けの辞書形式で返す。"""
+        points = []
+        for row in self._rows:
+            points.append({
+                "x": float(row[1]),
+                "y": float(row[0]),
+                "z": float(row[18]) if len(row) >= 19 else 0.0,
+                "bx": float(row[2]),
+                "by": float(row[3]),
+                "bz": float(row[4]),
+                "b_total": float(row[5]),
+                "n_samples": int(row[6]),
+                "is_reliable": int(row[16]),
+                "timestamp": row[17],
+            })
+        return points
+
     def flush(self):
         """バッファ内のデータをファイルに反映してバッファをクリアする"""
         if self._dirty_rewrite:
@@ -318,7 +365,8 @@ class DataRecorder:
                   deduplicate_cells=True,
                   max_std_threshold=RELIABLE_STD_THRESHOLD,
                   relative_std_ratio=DEFAULT_RELATIVE_STD_RATIO,
-                  reject_cell_outliers=True):
+                  reject_cell_outliers=True,
+                  sort_by_position=True):
         """既存のCSVファイルから誤差の大きいデータを除去・統合してクリーンなCSVを生成する後処理関数。
 
         Args:
@@ -329,6 +377,7 @@ class DataRecorder:
             max_std_threshold    : 許容する標準偏差の下限上限 [μT]。
             relative_std_ratio   : 強磁場領域での標準偏差相対許容率（|B| に対する割合）。
             reject_cell_outliers : Trueの場合、同一セルに3件以上ある際に中央値から大きく外れた測定回を除外。
+            sort_by_position     : Trueの場合、(r, c) 昇順でソート。Falseの場合は元の測定順を維持。
 
         Returns:
             str: 生成されたクリーンCSVのパス
@@ -363,8 +412,9 @@ class DataRecorder:
                     by_std = float(row[8])
                     bz_std = float(row[9])
                     is_rel = int(row[16])
+                    z_val = float(row[18]) if len(row) >= 19 and row[18] != "" else 0.0
 
-                    if any(math.isnan(v) or math.isinf(v) for v in (r, c, bx, by, bz, b_tot)):
+                    if any(math.isnan(v) or math.isinf(v) for v in (r, c, z_val, bx, by, bz, b_tot)):
                         continue
 
                     # 誤差フィルター判定（強磁場領域では相対誤差も許容）
@@ -378,7 +428,7 @@ class DataRecorder:
                     if deduplicate_cells:
                         if key not in cell_data:
                             cell_data[key] = []
-                        cell_data[key].append((bx, by, bz, n_samp, row))
+                        cell_data[key].append((bx, by, bz, n_samp, row, z_val))
                     else:
                         valid_rows.append(row)
 
@@ -407,6 +457,7 @@ class DataRecorder:
                     avg_bx = sum(e[0] * e[3] for e in entries) / tot_n
                     avg_by = sum(e[1] * e[3] for e in entries) / tot_n
                     avg_bz = sum(e[2] * e[3] for e in entries) / tot_n
+                    avg_z = sum(e[5] * e[3] for e in entries) / tot_n
                     avg_btot = math.sqrt(avg_bx**2 + avg_by**2 + avg_bz**2)
 
                     # 代表のタイムスタンプ等は最新のものを利用
@@ -419,10 +470,13 @@ class DataRecorder:
                     base_row[5] = round(avg_btot, 4)
                     base_row[6] = tot_n
                     base_row[16] = 1  # 統合後は信頼フラグ1
+                    if len(base_row) >= 19:
+                        base_row[18] = round(avg_z, 4)
                     valid_rows.append(base_row)
 
         # ソート (r昇順, c昇順)
-        valid_rows.sort(key=lambda x: (float(x[0]), float(x[1])))
+        if sort_by_position:
+            valid_rows.sort(key=lambda x: (float(x[0]), float(x[1])))
 
         with open(output_filepath, mode='w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
@@ -570,5 +624,203 @@ class DataRecorder:
             "drift_y": drift_r,
             "drift_total": drift_total
         }
+
+    @staticmethod
+    def smooth_spatial_vectors(input_filepath, output_filepath=None,
+                               radius=0.4, sigma=None):
+        """空間的な近傍ガウス平滑化により、歩行測定時の微小な位置ブレと磁気ノイズを低減する。
+
+        各測定点の周囲 radius [m] 以内にある測定点同士を、距離に応じたガウス重みと
+        サンプル数 (n_samples) で加重平均します。
+
+        Args:
+            input_filepath  : 入力元CSVパス。
+            output_filepath : 出力先CSVパス（省略時は input_filepath + '_smoothed.csv'）。
+            radius          : 平滑化の探索半径 [m]（デフォルト: 0.4m）。
+            sigma           : ガウス重みの標準偏差 [m]（省略時は radius / 2.0）。
+
+        Returns:
+            str: 生成された平滑化CSVのパス
+        """
+        if not os.path.exists(input_filepath):
+            raise FileNotFoundError(f"ファイルが見つかりません: {input_filepath}")
+
+        if output_filepath is None:
+            base, ext = os.path.splitext(input_filepath)
+            output_filepath = f"{base}_smoothed{ext}"
+
+        if sigma is None or sigma <= 0:
+            sigma = max(1e-4, radius * 0.5)
+
+        header = None
+        points = []
+        with open(input_filepath, mode='r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            for row in reader:
+                if not row or len(row) < 7:
+                    continue
+                try:
+                    r = float(row[0])
+                    c = float(row[1])
+                    bx = float(row[2])
+                    by = float(row[3])
+                    bz = float(row[4])
+                    n_samp = max(1, int(row[6])) if row[6] else 1
+                    z = float(row[18]) if len(row) >= 19 and row[18] != "" else 0.0
+                    points.append((r, c, z, bx, by, bz, n_samp, row))
+                except ValueError:
+                    continue
+
+        smoothed_rows = []
+        two_sigma_sq = 2.0 * (sigma ** 2)
+        for i, (ri, ci, zi, bxi, byi, bzi, ni, row_i) in enumerate(points):
+            w_sum = 0.0
+            sx = sy = sz = 0.0
+            for j, (rj, cj, zj, bxj, byj, bzj, nj, _) in enumerate(points):
+                dist = math.sqrt((ci - cj) ** 2 + (ri - rj) ** 2 + (zi - zj) ** 2)
+                if dist <= radius:
+                    w = math.exp(-(dist ** 2) / two_sigma_sq) * nj
+                    w_sum += w
+                    sx += bxj * w
+                    sy += byj * w
+                    sz += bzj * w
+
+            new_row = list(row_i)
+            if w_sum > 0:
+                avg_bx, avg_by, avg_bz = sx / w_sum, sy / w_sum, sz / w_sum
+                avg_btot = math.sqrt(avg_bx ** 2 + avg_by ** 2 + avg_bz ** 2)
+                new_row[2] = round(avg_bx, 4)
+                new_row[3] = round(avg_by, 4)
+                new_row[4] = round(avg_bz, 4)
+                new_row[5] = round(avg_btot, 4)
+            smoothed_rows.append(new_row)
+
+        with open(output_filepath, mode='w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            if header:
+                writer.writerow(header)
+            writer.writerows(smoothed_rows)
+
+        return output_filepath
+
+    @staticmethod
+    def export_for_visualizer(input_filepath, output_filepath=None, shift_origin=False):
+        """記録済みCSVを visualizer.py が小数座標・Z軸そのままに描画できる形式へ変換出力する。
+
+        visualizer.py は 1列目が 'timestamp' のフォーマットであれば (x, y, z) を整数に丸めず
+        小数座標のまま 3D/2D 空間へ展開できるため、歩行軌跡の可視化に最適です。
+
+        Args:
+            input_filepath  : 入力元CSVパス。
+            output_filepath : 出力先CSVパス（省略時は input_filepath + '_vis.csv'）。
+            shift_origin    : Trueの場合、最小の x, y 座標を 0 にシフト（負座標へ歩いた際の2D表示対策）。
+
+        Returns:
+            str: 可視化用CSVのパス
+        """
+        if not os.path.exists(input_filepath):
+            raise FileNotFoundError(f"ファイルが見つかりません: {input_filepath}")
+
+        if output_filepath is None:
+            base, ext = os.path.splitext(input_filepath)
+            output_filepath = f"{base}_vis{ext}"
+
+        parsed = []
+        with open(input_filepath, mode='r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for row in reader:
+                if not row or len(row) < 6:
+                    continue
+                try:
+                    y = float(row[0])
+                    x = float(row[1])
+                    bx = float(row[2])
+                    by = float(row[3])
+                    bz = float(row[4])
+                    ts = row[17] if len(row) >= 18 else ""
+                    z = float(row[18]) if len(row) >= 19 and row[18] != "" else 0.0
+                    parsed.append((ts, x, y, z, bx, by, bz))
+                except ValueError:
+                    continue
+
+        if shift_origin and parsed:
+            min_x = min(p[1] for p in parsed)
+            min_y = min(p[2] for p in parsed)
+            parsed = [(ts, x - min_x, y - min_y, z, bx, by, bz) for ts, x, y, z, bx, by, bz in parsed]
+
+        with open(output_filepath, mode='w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['timestamp', 'x', 'y', 'z', 'bx', 'by', 'bz'])
+            for ts, x, y, z, bx, by, bz in parsed:
+                writer.writerow([ts, round(x, 4), round(y, 4), round(z, 4),
+                                 round(bx, 4), round(by, 4), round(bz, 4)])
+
+        return output_filepath
+
+    @staticmethod
+    def process_walking_data(input_filepath, output_filepath=None,
+                             start_pos=None, end_pos=None,
+                             smooth_radius=0.35,
+                             export_visualizer_format=True,
+                             shift_origin=False):
+        """歩きながら記録したCSVに対し、誤差低減から可視化用出力までを一括実行する。
+
+        処理順:
+          1. (start_pos 指定時) ループ閉じ込みによる歩行ドリフト逆補正
+          2. clean_csv による不良行・外れ値除外と重複セル加重平均
+          3. (smooth_radius > 0 時) 近傍ガウス空間平滑化
+          4. (export_visualizer_format 時) visualizer.py 互換の小数値維持CSVを生成
+
+        Returns:
+            dict: 生成された標準CSVと可視化用CSVのパス情報
+        """
+        if not os.path.exists(input_filepath):
+            raise FileNotFoundError(f"ファイルが見つかりません: {input_filepath}")
+
+        base, ext = os.path.splitext(input_filepath)
+        final_csv = output_filepath or f"{base}_processed{ext}"
+        temp_files = []
+        current_path = input_filepath
+
+        try:
+            if start_pos is not None:
+                # ドリフト計算が不良行に引きずられないよう、測定順を保ったまま不良行のみ先に除外
+                prefilter_tmp = f"{base}_tmp_pre{ext}"
+                loop_tmp = f"{base}_tmp_loop{ext}"
+                temp_files.extend([prefilter_tmp, loop_tmp])
+                DataRecorder.clean_csv(
+                    current_path, prefilter_tmp,
+                    remove_unreliable=True, deduplicate_cells=False, sort_by_position=False
+                )
+                DataRecorder.correct_loop_closure(prefilter_tmp, loop_tmp, start_pos=start_pos, end_pos=end_pos)
+                current_path = loop_tmp
+
+            clean_tmp = f"{base}_tmp_clean{ext}" if smooth_radius and smooth_radius > 0 else final_csv
+            if clean_tmp != final_csv:
+                temp_files.append(clean_tmp)
+            DataRecorder.clean_csv(current_path, clean_tmp)
+            current_path = clean_tmp
+
+            if smooth_radius and smooth_radius > 0:
+                DataRecorder.smooth_spatial_vectors(current_path, final_csv, radius=smooth_radius)
+
+            vis_csv = None
+            if export_visualizer_format:
+                f_base, f_ext = os.path.splitext(final_csv)
+                vis_csv = DataRecorder.export_for_visualizer(
+                    final_csv, f"{f_base}_vis{f_ext}", shift_origin=shift_origin
+                )
+
+            return {
+                "processed_csv": final_csv,
+                "visualizer_csv": vis_csv
+            }
+        finally:
+            for p in temp_files:
+                if os.path.exists(p):
+                    os.remove(p)
+
 
 
