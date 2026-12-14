@@ -33,7 +33,6 @@ from tracker2_3 import (
     BackgroundPositionTracker as PdrBackgroundTracker,
 )
 
-<<<<<<< Updated upstream
 # カメラトラッカーモジュールのインポート判定
 try:
     from camera_tracker import BackgroundCameraTracker
@@ -42,9 +41,6 @@ except (ImportError, RuntimeError):
     CAMERA_TRACKER_AVAILABLE = False
 
 # センサーモジュールのインポート判定
-=======
-# 2. データ記録モジュール (recorder_2.py 優先、なければ recorder.py)
->>>>>>> Stashed changes
 try:
     from recorder_2 import DataRecorder
 except ImportError:
@@ -408,12 +404,8 @@ def run_record(output=DEFAULT_CSV_PATH,
 
     # トラッカーの初期化
     bg_tracker = None
-<<<<<<< Updated upstream
     bg_camera = None
     if tracking_mode == "tracker":
-=======
-    if tracking_mode == "pdr":
->>>>>>> Stashed changes
         if not use_mock and sensor is not None:
             bg_tracker = PdrBackgroundTracker(
                 sensor,
@@ -424,7 +416,6 @@ def run_record(output=DEFAULT_CSV_PATH,
             bg_tracker.start()
             print(f"  ・トラッキングエンジン: PDR歩行推定 (tracker2_3.py / 50Hz / 歩幅:{step_length}m)")
         else:
-<<<<<<< Updated upstream
             simple_tracker = PositionTracker()
     elif tracking_mode == "camera":
         if not CAMERA_TRACKER_AVAILABLE:
@@ -439,32 +430,6 @@ def run_record(output=DEFAULT_CSV_PATH,
             return
     else:
         simple_tracker = PositionTracker()
-=======
-            print("  ・トラッキングエンジン: PDR歩行モックモード")
-
-    elif tracking_mode == "integral":
-        if not INTEGRAL_AVAILABLE:
-            print("[エラー] 台形積分モジュール (tracker_2.py / tracker.py) が見つかりません。")
-            return
-        if not use_mock and sensor is not None:
-            bg_tracker = IntegralBackgroundTracker(sensor, sample_rate_hz=50)
-            bg_tracker.start()
-            print("  ・トラッキングエンジン: 台形積分・慣性航法 (50Hzバックグラウンド)")
-        else:
-            print("  ・トラッキングエンジン: 台形積分モックモード")
-
-    elif tracking_mode == "camera":
-        if not CAMERA_AVAILABLE:
-            print("[エラー] カメラモジュール (camera_tracker.py / OpenCV) が利用できません。")
-            return
-        bg_tracker = BackgroundCameraTracker(sample_rate_hz=30)
-        bg_tracker.start()
-        print("  ・トラッキングエンジン: USBカメラ＋ArUcoマーカー追跡 (30Hz)")
-        ans = input("  -> 現在のマーカー位置を原点 (0, 0) にセットしますか？ [Y/n]: ").strip().lower()
-        if ans in ("", "y", "yes"):
-            time.sleep(0.2)
-            bg_tracker.set_origin_to_current()
->>>>>>> Stashed changes
 
     recorder = DataRecorder(filename=output)
 
@@ -529,17 +494,12 @@ def run_record(output=DEFAULT_CSV_PATH,
                     if bg_tracker:
                         pos = bg_tracker.get_position()
                     else:
-<<<<<<< Updated upstream
                         pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
                 elif tracking_mode == "camera":
                     if bg_camera:
                         pos = bg_camera.get_position()
                     else:
                         pos = (0.0, 0.0, 0.0)
-=======
-                        pos = (cur_c * step_length, 0.0, 0.0)
-                        cur_c += 1
->>>>>>> Stashed changes
                 else:  # grid
                     pos = (cur_c, cur_r, 0.0)
 
@@ -703,7 +663,6 @@ def run_interactive_menu():
 
         if choice == "1":
             print("\nトラッキング方式を選択してください:")
-<<<<<<< Updated upstream
             print("  a. 慣性航法 (50Hz高速バックグラウンド追跡)")
             print("  b. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
             print("  c. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
@@ -711,24 +670,6 @@ def run_interactive_menu():
             t_choice = input("選択 [a/b/c/d] (デフォルト: c): ").strip().lower()
             mode_map = {"a": "tracker", "b": "grid", "c": "manual", "d": "camera"}
             t_mode = mode_map.get(t_choice, "manual")
-=======
-            print("  a. PDR歩行トラッキング (tracker2_3.py: 歩いて測る用・ドリフトなし)")
-            if INTEGRAL_AVAILABLE:
-                print("  b. 台形積分トラッキング (慣性航法: 台車や連続移動用)")
-            if CAMERA_AVAILABLE:
-                print("  c. カメラ＋ArUcoトラッキング (USBカメラで座標取得)")
-            print("  g. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
-            print("  m. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
-            t_choice = input("選択 [a/b/c/g/m] (デフォルト: a): ").strip().lower()
-            mode_map = {
-                "a": "pdr",
-                "b": "integral",
-                "c": "camera",
-                "g": "grid",
-                "m": "manual"
-            }
-            t_mode = mode_map.get(t_choice, "pdr")
->>>>>>> Stashed changes
 
             run_record(tracking_mode=t_mode)
         elif choice == "2":
@@ -777,16 +718,7 @@ def main():
     # record サブコマンド
     p_record = subparsers.add_parser("record", help="磁気データ測定・記録")
     p_record.add_argument("-o", "--output", default=DEFAULT_CSV_PATH, help=f"出力CSVファイルパス (デフォルト: {DEFAULT_CSV_PATH})")
-<<<<<<< Updated upstream
     p_record.add_argument("-t", "--tracking", choices=["tracker", "grid", "manual", "camera"], default="manual", help="位置トラッキング方式 (推奨: manual, grid, camera)")
-=======
-    p_record.add_argument(
-        "-t", "--tracking",
-        choices=["pdr", "tracker", "integral", "camera", "grid", "manual"],
-        default="pdr",
-        help="位置トラッキング方式 (デフォルト: pdr [tracker2_3.py])"
-    )
->>>>>>> Stashed changes
     p_record.add_argument("-s", "--samples", type=int, default=DEFAULT_SAMPLES_PER_CELL, help=f"1測定点あたりのサンプル数 (デフォルト: {DEFAULT_SAMPLES_PER_CELL})")
     p_record.add_argument("-i", "--interval", type=float, default=DEFAULT_STEP_INTERVAL, help="測定ループ周期 [秒]")
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
