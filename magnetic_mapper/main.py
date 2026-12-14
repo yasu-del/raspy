@@ -337,7 +337,9 @@ def run_record(output=DEFAULT_CSV_PATH,
                grid_cols=DEFAULT_GRID_COLS,
                grid_rows=DEFAULT_GRID_ROWS,
                use_mock=False,
-               tare=False):
+               tare=False,
+               camera_height_m=0.5,
+               marker_size_m=0.04):
     """磁束密度と位置情報を高精度サンプリングしてCSVに記録"""
     print("\n" + "=" * 60)
     print("   磁気マッピング・高精度データ記録モード (Record)")
@@ -378,9 +380,14 @@ def run_record(output=DEFAULT_CSV_PATH,
             print("[エラー] camera_tracker (OpenCV) が利用できないため、カメラ追跡を開始できません。")
             return
         try:
-            bg_camera = BackgroundCameraTracker(camera_id=0, marker_id=0, marker_size=0.04)
+            bg_camera = BackgroundCameraTracker(
+                camera_id=0,
+                marker_id=0,
+                marker_size=marker_size_m,
+                base_distance_m=camera_height_m,
+            )
             bg_camera.start()
-            print("  ・トラッキングエンジン: USBカメラ + ArUcoマーカー追跡スレッド稼働中")
+            print(f"  ・トラッキングエンジン: USBカメラ + ArUcoマーカー追跡 (遠近法Z推定有効 / 基準高さ={camera_height_m:.2f}m)")
         except Exception as e:
             print(f"[エラー] USBカメラの起動に失敗しました: {e}")
             return
@@ -611,7 +618,16 @@ def run_interactive_menu():
             mode_map = {"a": "tracker", "b": "grid", "c": "manual", "d": "camera"}
             t_mode = mode_map.get(t_choice, "manual")
 
-            run_record(tracking_mode=t_mode)
+            if t_mode == "camera":
+                h_str = input("カメラから基準面(Z=0)までの高さ [m] (空欄でデフォルト 0.5): ").strip()
+                try:
+                    cam_h = float(h_str) if h_str else 0.5
+                except ValueError:
+                    print("[警告] 無効な数値のためデフォルト 0.5m を使用します。")
+                    cam_h = 0.5
+                run_record(tracking_mode=t_mode, camera_height_m=cam_h)
+            else:
+                run_record(tracking_mode=t_mode)
         elif choice == "2":
             custom_path = input(f"読み込むCSVパス (空欄でデフォルト '{DEFAULT_CSV_PATH}'): ").strip()
             run_visualize(custom_path if custom_path else None)
@@ -665,6 +681,8 @@ def main():
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
     p_record.add_argument("--cols", type=int, default=DEFAULT_GRID_COLS, help="グリッド走査時の横マス数")
     p_record.add_argument("--rows", type=int, default=DEFAULT_GRID_ROWS, help="グリッド走査時の縦マス数")
+    p_record.add_argument("--camera-height", type=float, default=0.5, help="カメラ追跡時: カメラから基準面(Z=0)までの高さ [m] (デフォルト: 0.5)")
+    p_record.add_argument("--marker-size", type=float, default=0.04, help="カメラ追跡時: ArUcoマーカーの一辺サイズ [m] (デフォルト: 0.04)")
     p_record.add_argument("--tare", action="store_true", help="測定前に環境磁界のゼロ点補正を実行する")
     p_record.add_argument("--mock", action="store_true", help="センサー実機を使わずモックで実行")
 
@@ -697,6 +715,8 @@ def main():
         rows = getattr(args, "rows", DEFAULT_GRID_ROWS)
         mock = getattr(args, "mock", False)
         tare_flag = getattr(args, "tare", False)
+        cam_h = getattr(args, "camera_height", 0.5)
+        m_size = getattr(args, "marker_size", 0.04)
         run_record(
             output=output,
             tracking_mode=tracking,
@@ -706,7 +726,9 @@ def main():
             grid_cols=cols,
             grid_rows=rows,
             use_mock=mock,
-            tare=tare_flag
+            tare=tare_flag,
+            camera_height_m=cam_h,
+            marker_size_m=m_size
         )
     elif mode == "visualize":
         file_path = getattr(args, "file", None)

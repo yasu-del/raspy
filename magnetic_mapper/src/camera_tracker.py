@@ -19,7 +19,8 @@ camera_tracker.py - USBカメラ＋ArUcoマーカーによる位置推定モジ�
 座標系:
     - カメラ画像の右方向 → 世界X軸正
     - カメラ画像の下方向 → 世界Y軸正（物理空間で手前方向に相当）
-    - Z軸は 0 固定（2D平面上の測定を想定）
+    - Z軸は遠近法（マーカーの見かけの大きさ変化）から推定:
+      基準高さ(Z=0)よりカメラに近づくと Z > 0、遠ざかると Z < 0 [m]
 
 使い方:
     from camera_tracker import CameraPositionTracker
@@ -110,6 +111,9 @@ class CameraPositionTracker:
         marker_offset_y=0.03,
         pixels_per_meter=None,
         origin_pixel=None,
+        base_distance_m=0.5,
+        base_marker_px=None,
+        focal_length_px=None,
         camera_width=640,
         camera_height=480,
     ):
@@ -121,11 +125,16 @@ class CameraPositionTracker:
             marker_offset_y (float): マーカー中心からセンサーへのY方向オフセット [m]。
                 マーカーがセンサーの -Y 方向に 3cm の位置にあるため、
                 センサー位置 = マーカー位置 + (0, +0.03, 0) → デフォルト 0.03。
-            pixels_per_meter (float | None): 1メートルあたりのピクセル数。
+            pixels_per_meter (float | None): 基準面(Z=0)における1メートルあたりのピクセル数。
                 None の場合は calibrate() で設定するか、
                 マーカーサイズから自動推定を試みる。
             origin_pixel (tuple[float, float] | None): 世界座標の原点に対応する
                 画像上のピクセル座標 (px, py)。None の場合は画像中心を原点とする。
+            base_distance_m (float): カメラから基準面(Z=0)までの距離(高さ) [m]（デフォルト 0.5m）。
+            base_marker_px (float | None): 基準面(Z=0)でのマーカー1辺のピクセル長さ。
+                None の場合は初回検出時または set_origin_to_current() 時に自動設定する。
+            focal_length_px (float | None): カメラの焦点距離 [px]。
+                指定した場合は marker_size と合わせてカメラからの絶対距離を直接算出する。
             camera_width (int): カメラ解像度 横 [px]。
             camera_height (int): カメラ解像度 縦 [px]。
         """
@@ -143,8 +152,12 @@ class CameraPositionTracker:
         self._camera_width = camera_width
         self._camera_height = camera_height
 
-        # スケール変換パラメータ
+        # スケール変換・遠近法Z推定パラメータ
         self._pixels_per_meter = pixels_per_meter
+        self._base_distance_m = base_distance_m
+        self._init_base_marker_px = base_marker_px
+        self._base_marker_px = base_marker_px
+        self._focal_length_px = focal_length_px
         if origin_pixel is not None:
             self._origin_px = origin_pixel
         else:
@@ -251,8 +264,9 @@ class CameraPositionTracker:
             self._detected = False
             return self.pos_x, self.pos_y, self.pos_z
 
-        # マーカー中心のピクセル座標を計算
+        # マーカー中心のピクセル座標と1辺の平均ピクセル長さを計算
         center_px = np.mean(marker_corners, axis=0)  # (cx, cy)
+        avg_side_px = self._calc_marker_side_px(marker_corners)
 
         # pixels_per_meter が未設定の場合、マーカーサイズから自動推定
         if self._pixels_per_meter is None:
@@ -262,15 +276,39 @@ class CameraPositionTracker:
             self._detected = False
             return self.pos_x, self.pos_y, self.pos_z
 
+        # 遠近法Z推定用の基準マーカーサイズ（初回検出時に自動設定）
+        if self._base_marker_px is None and avg_side_px > 0:
+            self._base_marker_px = avg_side_px
+
+        # Z座標の推定（ピンホールカメラモデル / 遠近法）
+        # カメラに近づくとマーカーが大きく見え (Z > 0)、遠ざかると小さく見える (Z < 0)
+        if avg_side_px > 0 and self._base_distance_m is not None and self._base_distance_m > 0:
+            if self._focal_length_px is not None and self._focal_length_px > 0 and self._marker_size > 0:
+                current_dist_m = (self._focal_length_px * self._marker_size) / avg_side_px
+                pos_z = self._base_distance_m - current_dist_m
+            elif self._base_marker_px is not None and self._base_marker_px > 0:
+                current_dist_m = self._base_distance_m * (self._base_marker_px / avg_side_px)
+                pos_z = self._base_distance_m - current_dist_m
+            else:
+                pos_z = 0.0
+        else:
+            pos_z = 0.0
+
+        # 高さに連動した X, Y スケール補正（基準面での pixels_per_meter を距離比でスケーリング）
+        if self._base_marker_px is not None and self._base_marker_px > 0 and avg_side_px > 0:
+            current_ppm = self._pixels_per_meter * (avg_side_px / self._base_marker_px)
+        else:
+            current_ppm = self._pixels_per_meter
+
         # ピクセル座標 → 世界座標 [m] に変換
         # 原点ピクセルからの差分をメートルに変換
-        marker_x = (center_px[0] - self._origin_px[0]) / self._pixels_per_meter
-        marker_y = (center_px[1] - self._origin_px[1]) / self._pixels_per_meter
+        marker_x = (center_px[0] - self._origin_px[0]) / current_ppm
+        marker_y = (center_px[1] - self._origin_px[1]) / current_ppm
 
         # マーカー位置にオフセットを加えてセンサー位置を計算
         self.pos_x = marker_x + self._marker_offset[0]
         self.pos_y = marker_y + self._marker_offset[1]
-        self.pos_z = 0.0  # 2D平面測定のためZ=0固定
+        self.pos_z = pos_z
 
         self._detected = True
         self._last_time = now
@@ -282,10 +320,11 @@ class CameraPositionTracker:
         return self.pos_x, self.pos_y, self.pos_z
 
     def reset(self, x=0.0, y=0.0, z=0.0):
-        """推定位置をリセットし、原点を現在のマーカー位置に再設定する。"""
+        """推定位置をリセットし、基準マーカーサイズも初期状態に戻す。"""
         self.pos_x = x
         self.pos_y = y
         self.pos_z = z
+        self._base_marker_px = self._init_base_marker_px
         self._detected = False
         self._last_time = None
 
@@ -344,13 +383,18 @@ class CameraPositionTracker:
 
         for i, mid in enumerate(ids.flatten()):
             if mid == self._marker_id:
-                center = np.mean(corners[i][0], axis=0)
+                marker_corners = corners[i][0]
+                center = np.mean(marker_corners, axis=0)
+                avg_side_px = self._calc_marker_side_px(marker_corners)
                 self._origin_px = (float(center[0]), float(center[1]))
+                if avg_side_px > 0:
+                    self._base_marker_px = avg_side_px
                 self.pos_x = self._marker_offset[0]
                 self.pos_y = self._marker_offset[1]
                 self.pos_z = 0.0
                 print(f"[CameraTracker] 原点設定完了: "
-                      f"pixel=({self._origin_px[0]:.0f}, {self._origin_px[1]:.0f})")
+                      f"pixel=({self._origin_px[0]:.0f}, {self._origin_px[1]:.0f}), "
+                      f"base_size={avg_side_px:.1f}px (Z=0基準)")
                 return True
 
         print(f"[CameraTracker] マーカーID={self._marker_id} が見つかりません。")
@@ -415,6 +459,16 @@ class CameraPositionTracker:
     # ------------------------------------------------------------------
     # 内部メソッド
     # ------------------------------------------------------------------
+    @staticmethod
+    def _calc_marker_side_px(marker_corners):
+        """マーカーの4辺の平均ピクセル長さを算出する。"""
+        side_lengths = []
+        for i in range(4):
+            p1 = marker_corners[i]
+            p2 = marker_corners[(i + 1) % 4]
+            side_lengths.append(float(np.linalg.norm(p2 - p1)))
+        return float(np.mean(side_lengths))
+
     def _auto_calibrate_from_marker(self, marker_corners):
         """検出されたマーカーの辺のピクセル長さと既知の物理サイズから
         pixels_per_meter を自動推定する。
@@ -422,14 +476,7 @@ class CameraPositionTracker:
         Args:
             marker_corners: マーカーの4隅のピクセル座標 shape=(4, 2)
         """
-        # 4辺の平均ピクセル長さを計算
-        side_lengths = []
-        for i in range(4):
-            p1 = marker_corners[i]
-            p2 = marker_corners[(i + 1) % 4]
-            side_lengths.append(np.linalg.norm(p2 - p1))
-
-        avg_side_px = np.mean(side_lengths)
+        avg_side_px = self._calc_marker_side_px(marker_corners)
 
         if avg_side_px > 0 and self._marker_size > 0:
             self._pixels_per_meter = avg_side_px / self._marker_size
@@ -485,7 +532,7 @@ class CameraPositionTracker:
                     pos = self.get_position()
                     cv2.putText(
                         frame,
-                        f"Sensor: ({pos[0]:.3f}, {pos[1]:.3f}) m",
+                        f"Sensor: ({pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}) m",
                         (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                         (0, 255, 0), 2,
@@ -521,6 +568,9 @@ class BackgroundCameraTracker:
         marker_offset_y=0.03,
         pixels_per_meter=None,
         origin_pixel=None,
+        base_distance_m=0.5,
+        base_marker_px=None,
+        focal_length_px=None,
         sample_rate_hz=30,
         camera_width=640,
         camera_height=480,
@@ -537,6 +587,9 @@ class BackgroundCameraTracker:
             marker_offset_y=marker_offset_y,
             pixels_per_meter=pixels_per_meter,
             origin_pixel=origin_pixel,
+            base_distance_m=base_distance_m,
+            base_marker_px=base_marker_px,
+            focal_length_px=focal_length_px,
             camera_width=camera_width,
             camera_height=camera_height,
         )

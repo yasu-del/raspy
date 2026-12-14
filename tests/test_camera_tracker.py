@@ -477,6 +477,37 @@ def test_background_tracker():
 
 
 # ==============================================================================
+# テスト 11: 遠近法によるZ座標推定
+# ==============================================================================
+def test_perspective_z_estimation():
+    print("\n[テスト11] 遠近法によるZ座標推定")
+    print("-" * 50)
+
+    # 基準高さ D0 = 0.50m、基準マーカーサイズ = 80px
+    tracker = CameraPositionTracker(
+        camera_id=0, marker_id=0, marker_size=0.04,
+        marker_offset_y=0.0,
+        base_distance_m=0.50,
+    )
+    tracker._aruco_dict, tracker._aruco_detector = _create_aruco_detector()
+
+    # 基準面 (Z=0): 80px
+    frame_base = generate_aruco_marker_image(marker_id=0, marker_px=80, center=(320, 240))
+    pos0 = tracker.update_position(frame=frame_base, timestamp=1.0)
+    assert_near(pos0[2], 0.0, 0.01, "基準サイズ(80px)で Z ≈ 0.0m")
+
+    # カメラに近づく (100px): D = 0.50 * (80 / 100) = 0.40m → Z = 0.50 - 0.40 = +0.10m
+    frame_near = generate_aruco_marker_image(marker_id=0, marker_px=100, center=(320, 240))
+    pos_near = tracker.update_position(frame=frame_near, timestamp=2.0)
+    assert_near(pos_near[2], 0.10, 0.015, "拡大時(100px)で Z ≈ +0.10m")
+
+    # カメラから遠ざかる (64px): D = 0.50 * (80 / 64) = 0.625m → Z = 0.50 - 0.625 = -0.125m
+    frame_far = generate_aruco_marker_image(marker_id=0, marker_px=64, center=(320, 240))
+    pos_far = tracker.update_position(frame=frame_far, timestamp=3.0)
+    assert_near(pos_far[2], -0.125, 0.015, "縮小時(64px)で Z ≈ -0.125m")
+
+
+# ==============================================================================
 # メイン
 # ==============================================================================
 if __name__ == "__main__":
@@ -495,6 +526,7 @@ if __name__ == "__main__":
     test_offset_correction()
     test_continuous_tracking()
     test_background_tracker()
+    test_perspective_z_estimation()
 
     print("\n" + "=" * 60)
     print(f"  テスト結果: {_pass_count} PASS / {_fail_count} FAIL")
