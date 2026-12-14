@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Magnetic Field Mapper - Raspberry Pi メイン制御プログラム (main.py)
+Magnetic Field Mapper - Raspberry Pi メイン制御プログラム (main_2.py)
 
-機能概要:
-  - 磁気センサー(BNO055)からの高精度データ取得・外れ値除去統計計算
-  - 慣性航法(PositionTracker/BackgroundPositionTracker)およびグリッド走査による位置推定
-  - DataRecorderによるリアルタイムCSV記録
-  - UnifiedMagneticVisualizerによる2D/3D可視化
-  - センサーキャリブレーション確認・保存/復元・リアルタイムモニター
-  - 環境磁界ゼロ点補正（Tare）機能
-
-誤差低減対策 (2026年改修):
-  1. サンプリング間隔の適正化 (20Hz ODR同期・重複読み取り防止)
-  2. 外れ値除去 (トリム平均 / 最大最小カット) によるスパイクノイズ低減
-  3. バックグラウンド高速トラッキングスレッド (50Hz) による積分の数値誤差・ドリフト劇的低減
-  4. 動作モード NDOF_FMC_OFF 対応 (磁石接近による自動キャリブレーション誤作動防止)
-  5. 地磁気・環境磁気ゼロ点相殺 (Tare) 機能
+統合モジュール:
+  - tracker2_3.py   : PDR（歩行者デッドレコニング）＋スムージング位置推定 [メイン]
+  - sensor_2.py     : BNO055 磁気・IMUセンサー制御 (sensor.py も自動フォールバック対応)
+  - recorder_2.py   : CSV記録・外れ値除去・ドリフト補正 (recorder.py も自動フォールバック対応)
+  - tracker_2.py    : 台形積分・慣性航法 (存在する場合に integral モードとして利用可能)
+  - camera_tracker.py: USBカメラ＋ArUcoマーカー追跡 (存在する場合に camera モードとして利用可能)
 """
 
 import sys
@@ -27,16 +19,21 @@ import argparse
 import random
 from datetime import datetime
 
-# モジュール検索パスに src ディレクトリを追加
+# モジュール検索パスに src ディレクトリとカレントディレクトリを追加
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(BASE_DIR, "src")
 DATA_DIR = os.path.join(BASE_DIR, "data")
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
+for p in (SRC_DIR, BASE_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-from recorder import DataRecorder
-from tracker import PositionTracker, BackgroundPositionTracker
+# 1. PDR歩行トラッカー (tracker2_3.py) のインポート
+from tracker2_3 import (
+    PositionTracker as PdrPositionTracker,
+    BackgroundPositionTracker as PdrBackgroundTracker,
+)
 
+<<<<<<< Updated upstream
 # カメラトラッカーモジュールのインポート判定
 try:
     from camera_tracker import BackgroundCameraTracker
@@ -45,13 +42,50 @@ except (ImportError, RuntimeError):
     CAMERA_TRACKER_AVAILABLE = False
 
 # センサーモジュールのインポート判定
+=======
+# 2. データ記録モジュール (recorder_2.py 優先、なければ recorder.py)
+>>>>>>> Stashed changes
 try:
-    from sensor import BNO055Sensor
+    from recorder_2 import DataRecorder
+except ImportError:
+    from recorder import DataRecorder
+
+# 3. センサーモジュール (sensor_2.py 優先、なければ sensor.py)
+try:
+    from sensor_2 import BNO055Sensor
     SENSOR_AVAILABLE = True
 except (ImportError, RuntimeError):
-    SENSOR_AVAILABLE = False
+    try:
+        from sensor import BNO055Sensor
+        SENSOR_AVAILABLE = True
+    except (ImportError, RuntimeError):
+        SENSOR_AVAILABLE = False
 
-# 可視化モジュールのインポート判定
+# 4. 従来の台形積分トラッカー (tracker_2.py / tracker.py があれば利用可能にする)
+try:
+    from tracker_2 import (
+        PositionTracker as IntegralPositionTracker,
+        BackgroundPositionTracker as IntegralBackgroundTracker,
+    )
+    INTEGRAL_AVAILABLE = True
+except ImportError:
+    try:
+        from tracker import (
+            PositionTracker as IntegralPositionTracker,
+            BackgroundPositionTracker as IntegralBackgroundTracker,
+        )
+        INTEGRAL_AVAILABLE = True
+    except ImportError:
+        INTEGRAL_AVAILABLE = False
+
+# 5. カメラトラッカー (camera_tracker.py があれば利用可能にする)
+try:
+    from camera_tracker import CameraPositionTracker, BackgroundCameraTracker
+    CAMERA_AVAILABLE = True
+except Exception:
+    CAMERA_AVAILABLE = False
+
+# 6. 可視化モジュール
 try:
     from visualizer import UnifiedMagneticVisualizer
     VISUALIZER_AVAILABLE = True
@@ -62,12 +96,13 @@ except (ImportError, RuntimeError):
 # ==============================================================================
 # 共通定数・サンプリング処理
 # ==============================================================================
-# BNO055の地磁気センサーODR (20Hz = 50ms) に合わせたサンプリング間隔
 DEFAULT_SAMPLES_PER_CELL = 7     # 外れ値除去(トリム平均)を行うため7サンプル推奨
 DEFAULT_SAMPLE_INTERVAL = 0.05   # 50ms (20Hz更新周期に同期)
 DEFAULT_STEP_INTERVAL = 0.2      # 200ms
 DEFAULT_GRID_COLS = 10
 DEFAULT_GRID_ROWS = 10
+DEFAULT_STEP_LENGTH = 0.65       # PDRのデフォルト歩幅 [m]
+DEFAULT_STEP_THRESHOLD = 1.2     # PDRのデフォルト歩行検知閾値 [m/s^2]
 DEFAULT_CSV_PATH = os.path.join(DATA_DIR, "recorded_data.csv")
 CALIBRATION_PROFILE_PATH = os.path.join(DATA_DIR, "bno055_calib_profile.json")
 
@@ -86,11 +121,10 @@ def compute_stats(bx_list, by_list, bz_list, use_trimmed=True):
         if n_elem == 0:
             return 0.0, 0.0
         if not use_trimmed or n_elem < 4:
-            # サンプル数が少ない場合は通常の相加平均
             m = sum(lst) / n_elem
             std = math.sqrt(sum((v - m) ** 2 for v in lst) / max(1, n_elem - 1)) if n_elem > 1 else 0.0
             return m, std
-        
+
         # トリム平均: 最大値と最小値を1つずつ除外してスパイクノイズを除去
         sorted_lst = sorted(lst)
         trimmed = sorted_lst[1:-1]
@@ -113,20 +147,18 @@ def compute_stats(bx_list, by_list, bz_list, use_trimmed=True):
 
 
 def sample_sensor_magnetic_stats(sensor, n=DEFAULT_SAMPLES_PER_CELL,
-                                interval=DEFAULT_SAMPLE_INTERVAL,
-                                tare_offset=(0.0, 0.0, 0.0)):
+                                 interval=DEFAULT_SAMPLE_INTERVAL,
+                                 tare_offset=(0.0, 0.0, 0.0)):
     """センサーから指定回数サンプリングして統計情報を取得（重複防止・外れ値除去）"""
     bx_list, by_list, bz_list = [], [], []
     last_raw = None
 
     for _ in range(n):
-        # センサーレジスタ更新を待つ重複防止ループ
         for retry in range(3):
             mag = sensor.read_magnetic_vector()
             current_raw = sensor.get_last_mag_raw() if hasattr(sensor, "get_last_mag_raw") else None
 
             if mag is not None:
-                # 生データが更新されたか、あるいはリトライ最終回なら採用
                 if last_raw is None or current_raw != last_raw or retry == 2:
                     last_raw = current_raw
                     bx_list.append(mag[0] - tare_offset[0])
@@ -166,7 +198,6 @@ def initialize_sensor(mode="NDOF_FMC_OFF"):
         return None
     try:
         sensor = BNO055Sensor(mode=mode)
-        # 保存済みキャリブレーションプロファイルが存在すれば自動ロード
         if os.path.exists(CALIBRATION_PROFILE_PATH):
             if sensor.load_calibration_profile(CALIBRATION_PROFILE_PATH):
                 print(f"[情報] キャリブレーション設定をロードしました: {CALIBRATION_PROFILE_PATH}")
@@ -193,7 +224,7 @@ def run_calibration(sensor=None):
     print("  ※ 終了するには Ctrl+C を押してください。\n")
 
     if sensor is None:
-        sensor = initialize_sensor(mode="NDOF")  # キャリブレーション時はNDOFで実行
+        sensor = initialize_sensor(mode="NDOF")
 
     if sensor is None:
         print("[エラー] センサー実機が検出されないため、キャリブレーションを実行できません。")
@@ -269,10 +300,11 @@ def run_tare(sensor=None, use_mock=False):
 # ==============================================================================
 # サブコマンド 2: リアルタイムモニター (monitor)
 # ==============================================================================
-def run_monitor(sensor=None, use_mock=False):
-    """現在のセンサー値をリアルタイムにターミナル表示"""
+def run_monitor(sensor=None, tracking_mode="pdr", use_mock=False,
+                step_length=DEFAULT_STEP_LENGTH, step_threshold=DEFAULT_STEP_THRESHOLD):
+    """現在のセンサー値とトラッカー位置（歩数・座標）をリアルタイムにターミナル表示"""
     print("\n" + "=" * 60)
-    print("   BNO055 リアルタイム・センサーモニター")
+    print(f"   BNO055 リアルタイム・センサーモニター [方式: {tracking_mode}]")
     print("=" * 60)
     print("終了するには Ctrl+C を押してください。\n")
 
@@ -282,7 +314,10 @@ def run_monitor(sensor=None, use_mock=False):
             print("[情報] センサー実機が見つからないため、モック表示に切り替えます。")
             use_mock = True
 
-    tracker = PositionTracker()
+    if tracking_mode == "integral" and INTEGRAL_AVAILABLE:
+        tracker = IntegralPositionTracker()
+    else:
+        tracker = PdrPositionTracker(step_length=step_length, step_threshold=step_threshold)
 
     try:
         while True:
@@ -312,9 +347,11 @@ def run_monitor(sensor=None, use_mock=False):
                 pos = (0.0, 0.0, 0.0)
                 calib_str = "MOCK"
 
+            step_str = f"[Step] {tracker.step_count:3d}歩 | " if hasattr(tracker, "step_count") else ""
             line = (
                 f"\r[Mag] {b_total:6.1f} uT (X:{bx:5.1f}, Y:{by:5.1f}, Z:{bz:5.1f}) | "
-                f"[Pos] ({pos[0]:4.1f}, {pos[1]:4.1f}, {pos[2]:4.1f})m | "
+                f"{step_str}"
+                f"[Pos] ({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f})m | "
                 f"[Acc] ({ax:4.1f}, {ay:4.1f}, {az:4.1f}) | "
                 f"[{calib_str}]"
             )
@@ -330,18 +367,25 @@ def run_monitor(sensor=None, use_mock=False):
 # サブコマンド 3: 測定・データ記録 (record)
 # ==============================================================================
 def run_record(output=DEFAULT_CSV_PATH,
-               tracking_mode="tracker",
+               tracking_mode="pdr",
                samples_per_cell=DEFAULT_SAMPLES_PER_CELL,
                sample_interval=DEFAULT_SAMPLE_INTERVAL,
                step_interval=DEFAULT_STEP_INTERVAL,
                grid_cols=DEFAULT_GRID_COLS,
                grid_rows=DEFAULT_GRID_ROWS,
+               step_length=DEFAULT_STEP_LENGTH,
+               step_threshold=DEFAULT_STEP_THRESHOLD,
                use_mock=False,
-               tare=False):
-    """磁束密度と位置情報を高精度サンプリングしてCSVに記録"""
+               tare=False,
+               loop_closure=False):
+    """磁束密度と位置情報をサンプリングしてCSVに記録"""
     print("\n" + "=" * 60)
     print("   磁気マッピング・高精度データ記録モード (Record)")
     print("=" * 60)
+
+    # 互換性維持: 従来の "-t tracker" 指定時は "pdr" として動作させる
+    if tracking_mode == "tracker":
+        tracking_mode = "pdr"
 
     sensor = None
     if not use_mock:
@@ -359,19 +403,28 @@ def run_record(output=DEFAULT_CSV_PATH,
         calib = sensor.get_calibration_status()
         if calib[3] < 2:
             print(f"[注意] 磁気センサーのキャリブレーション状態が低いです (Mag: {calib[3]}/3)。")
-            print("       測定精度を高めるため、事前に 'python main.py calibrate' で")
+            print("       測定精度を高めるため、事前に 'python main_2.py calibrate' で")
             print("       センサーを8の字に動かして校正することを強く推奨します。\n")
 
     # トラッカーの初期化
-    # trackerモードかつ実機センサーがある場合、50Hzのバックグラウンドスレッドで高精度追跡
     bg_tracker = None
+<<<<<<< Updated upstream
     bg_camera = None
     if tracking_mode == "tracker":
+=======
+    if tracking_mode == "pdr":
+>>>>>>> Stashed changes
         if not use_mock and sensor is not None:
-            bg_tracker = BackgroundPositionTracker(sensor, sample_rate_hz=50)
+            bg_tracker = PdrBackgroundTracker(
+                sensor,
+                sample_rate_hz=50,
+                step_length=step_length,
+                step_threshold=step_threshold
+            )
             bg_tracker.start()
-            print("  ・トラッキングエンジン: 50Hz 高速バックグラウンド追跡スレッド稼働中")
+            print(f"  ・トラッキングエンジン: PDR歩行推定 (tracker2_3.py / 50Hz / 歩幅:{step_length}m)")
         else:
+<<<<<<< Updated upstream
             simple_tracker = PositionTracker()
     elif tracking_mode == "camera":
         if not CAMERA_TRACKER_AVAILABLE:
@@ -386,6 +439,32 @@ def run_record(output=DEFAULT_CSV_PATH,
             return
     else:
         simple_tracker = PositionTracker()
+=======
+            print("  ・トラッキングエンジン: PDR歩行モックモード")
+
+    elif tracking_mode == "integral":
+        if not INTEGRAL_AVAILABLE:
+            print("[エラー] 台形積分モジュール (tracker_2.py / tracker.py) が見つかりません。")
+            return
+        if not use_mock and sensor is not None:
+            bg_tracker = IntegralBackgroundTracker(sensor, sample_rate_hz=50)
+            bg_tracker.start()
+            print("  ・トラッキングエンジン: 台形積分・慣性航法 (50Hzバックグラウンド)")
+        else:
+            print("  ・トラッキングエンジン: 台形積分モックモード")
+
+    elif tracking_mode == "camera":
+        if not CAMERA_AVAILABLE:
+            print("[エラー] カメラモジュール (camera_tracker.py / OpenCV) が利用できません。")
+            return
+        bg_tracker = BackgroundCameraTracker(sample_rate_hz=30)
+        bg_tracker.start()
+        print("  ・トラッキングエンジン: USBカメラ＋ArUcoマーカー追跡 (30Hz)")
+        ans = input("  -> 現在のマーカー位置を原点 (0, 0) にセットしますか？ [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            time.sleep(0.2)
+            bg_tracker.set_origin_to_current()
+>>>>>>> Stashed changes
 
     recorder = DataRecorder(filename=output)
 
@@ -444,20 +523,23 @@ def run_record(output=DEFAULT_CSV_PATH,
                 print(f"  -> 記録完了 #{count}: Pos=({pos[0]:.1f}, {pos[1]:.1f}, {pos[2]:.1f}), |B|={b_tot:.2f} uT (±{max(mag_std):.2f})")
 
         else:
-            # 連続自動取得ループ (tracker または grid)
+            # 連続自動取得ループ (pdr / integral / camera / grid)
             while True:
-                now = time.time()
-
-                if tracking_mode == "tracker":
+                if tracking_mode in ("pdr", "integral", "camera"):
                     if bg_tracker:
                         pos = bg_tracker.get_position()
                     else:
+<<<<<<< Updated upstream
                         pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
                 elif tracking_mode == "camera":
                     if bg_camera:
                         pos = bg_camera.get_position()
                     else:
                         pos = (0.0, 0.0, 0.0)
+=======
+                        pos = (cur_c * step_length, 0.0, 0.0)
+                        cur_c += 1
+>>>>>>> Stashed changes
                 else:  # grid
                     pos = (cur_c, cur_r, 0.0)
 
@@ -476,14 +558,21 @@ def run_record(output=DEFAULT_CSV_PATH,
                     count += 1
                     b_tot = math.sqrt(sum(v**2 for v in mag_avg))
 
+                    # PDRモードのときは歩数も表示
+                    if bg_tracker and hasattr(bg_tracker, "get_step_count"):
+                        step_info = f"歩数:{bg_tracker.get_step_count():3d} | "
+                    elif tracking_mode == "camera" and bg_tracker and hasattr(bg_tracker, "is_detected"):
+                        step_info = f"Cam:{'検出' if bg_tracker.is_detected() else '未検出'} | "
+                    else:
+                        step_info = ""
+
                     sys.stdout.write(
-                        f"\r[{count:4d}件] Pos:({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f})m | "
+                        f"\r[{count:4d}件] {step_info}Pos:({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f})m | "
                         f"|B|: {b_tot:6.2f}uT (Bx:{mag_avg[0]:5.1f}, By:{mag_avg[1]:5.1f}, Bz:{mag_avg[2]:5.1f}) "
                         f"std:±{max(mag_std):4.2f} "
                     )
                     sys.stdout.flush()
 
-                # グリッドモードの場合は次のマスへインクリメント
                 if tracking_mode == "grid":
                     cur_c += 1
                     if cur_c >= grid_cols:
@@ -509,6 +598,18 @@ def run_record(output=DEFAULT_CSV_PATH,
         print(f"保存先: {recorder.filename}")
         print("-" * 60)
 
+        # recorder_2.py のループ閉じ込み補正機能がある場合は終了時に案内
+        if tracking_mode in ("pdr", "integral") and count >= 2 and hasattr(DataRecorder, "correct_loop_closure"):
+            do_loop = loop_closure
+            if not do_loop:
+                ans = input("\nスタート地点 (0, 0) に戻って終了しましたか？ ループ閉じ込みドリフト補正を実行しますか？ [y/N]: ").strip().lower()
+                do_loop = ans in ("y", "yes")
+            if do_loop:
+                try:
+                    DataRecorder.correct_loop_closure(recorder.filename, start_pos=(0.0, 0.0), end_pos=(0.0, 0.0))
+                except Exception as e:
+                    print(f"[警告] ループ閉じ込み補正をスキップしました: {e}")
+
 
 # ==============================================================================
 # サブコマンド 4: 可視化 (visualize)
@@ -519,11 +620,11 @@ def run_visualize(file_path=None):
     print("   磁力線マッピング・可視化 (Visualize)")
     print("=" * 60)
 
-    # 読み込むCSVの探索
     candidates = []
     if file_path:
         candidates.append(file_path)
     candidates.extend([
+        os.path.join(DATA_DIR, "recorded_data_loop_corrected.csv"),
         os.path.join(DATA_DIR, "recorded_data.csv"),
         os.path.join(DATA_DIR, "magnetic_data.csv"),
         os.path.join(DATA_DIR, "test_run.csv")
@@ -546,7 +647,6 @@ def run_visualize(file_path=None):
         _show_csv_cli_summary(target_file)
         return
 
-    # DISPLAY環境変数のチェック
     if sys.platform != "win32" and not os.environ.get("DISPLAY"):
         print("\n[エラー] DISPLAY環境変数が設定されていません (GUI画面がありません)。")
         print("ターミナルのみの接続ではGUIを表示できません。")
@@ -603,6 +703,7 @@ def run_interactive_menu():
 
         if choice == "1":
             print("\nトラッキング方式を選択してください:")
+<<<<<<< Updated upstream
             print("  a. 慣性航法 (50Hz高速バックグラウンド追跡)")
             print("  b. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
             print("  c. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
@@ -610,6 +711,24 @@ def run_interactive_menu():
             t_choice = input("選択 [a/b/c/d] (デフォルト: c): ").strip().lower()
             mode_map = {"a": "tracker", "b": "grid", "c": "manual", "d": "camera"}
             t_mode = mode_map.get(t_choice, "manual")
+=======
+            print("  a. PDR歩行トラッキング (tracker2_3.py: 歩いて測る用・ドリフトなし)")
+            if INTEGRAL_AVAILABLE:
+                print("  b. 台形積分トラッキング (慣性航法: 台車や連続移動用)")
+            if CAMERA_AVAILABLE:
+                print("  c. カメラ＋ArUcoトラッキング (USBカメラで座標取得)")
+            print("  g. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
+            print("  m. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
+            t_choice = input("選択 [a/b/c/g/m] (デフォルト: a): ").strip().lower()
+            mode_map = {
+                "a": "pdr",
+                "b": "integral",
+                "c": "camera",
+                "g": "grid",
+                "m": "manual"
+            }
+            t_mode = mode_map.get(t_choice, "pdr")
+>>>>>>> Stashed changes
 
             run_record(tracking_mode=t_mode)
         elif choice == "2":
@@ -636,33 +755,44 @@ def main():
         description="Raspberry Pi 磁力線マッピングシステム (Magnetic Field Mapper)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""使用例:
-  python main.py                           # 対話メニュー起動
-  python main.py record -t manual          # マニュアル測定（位置誤差最小・推奨）
-  python main.py record -t grid -s 7       # グリッドモードで7サンプル測定
-  python main.py record --tare             # 事前ゼロ点補正を行ってから記録
-  python main.py tare                      # 単独で環境磁界ゼロ点補正を実行
-  python main.py calibrate                 # キャリブレーション確認とプロファイル保存
-  python main.py monitor                   # リアルタイムセンサーモニター
+  python3 main_2.py                            # 対話メニュー起動
+  python3 main_2.py record -t pdr              # PDR歩行トラッキング (tracker2_3.py) で記録
+  python3 main_2.py record -t pdr --step-length 0.55  # 歩幅55cm指定で記録
+  python3 main_2.py record -t manual           # マニュアル測定
+  python3 main_2.py record -t grid -s 7        # グリッドモードで7サンプル測定
+  python3 main_2.py record --tare              # 事前ゼロ点補正を行ってから記録
+  python3 main_2.py calibrate                  # キャリブレーション確認とプロファイル保存
+  python3 main_2.py monitor                    # リアルタイムセンサー＆歩数モニター
         """
     )
 
-    # 従来の --mode オプション（完全互換用）
     parser.add_argument(
         "--mode",
         choices=["record", "visualize", "calibrate", "monitor", "tare"],
         help="実行モード"
     )
 
-    # サブコマンド対応
     subparsers = parser.add_subparsers(dest="subcommand", help="サブコマンド")
 
     # record サブコマンド
     p_record = subparsers.add_parser("record", help="磁気データ測定・記録")
     p_record.add_argument("-o", "--output", default=DEFAULT_CSV_PATH, help=f"出力CSVファイルパス (デフォルト: {DEFAULT_CSV_PATH})")
+<<<<<<< Updated upstream
     p_record.add_argument("-t", "--tracking", choices=["tracker", "grid", "manual", "camera"], default="manual", help="位置トラッキング方式 (推奨: manual, grid, camera)")
+=======
+    p_record.add_argument(
+        "-t", "--tracking",
+        choices=["pdr", "tracker", "integral", "camera", "grid", "manual"],
+        default="pdr",
+        help="位置トラッキング方式 (デフォルト: pdr [tracker2_3.py])"
+    )
+>>>>>>> Stashed changes
     p_record.add_argument("-s", "--samples", type=int, default=DEFAULT_SAMPLES_PER_CELL, help=f"1測定点あたりのサンプル数 (デフォルト: {DEFAULT_SAMPLES_PER_CELL})")
     p_record.add_argument("-i", "--interval", type=float, default=DEFAULT_STEP_INTERVAL, help="測定ループ周期 [秒]")
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
+    p_record.add_argument("--step-length", type=float, default=DEFAULT_STEP_LENGTH, help=f"PDRの1歩あたりの歩幅 [m] (デフォルト: {DEFAULT_STEP_LENGTH})")
+    p_record.add_argument("--step-threshold", type=float, default=DEFAULT_STEP_THRESHOLD, help=f"PDRの歩行検知加速度閾値 [m/s^2] (デフォルト: {DEFAULT_STEP_THRESHOLD})")
+    p_record.add_argument("--loop-closure", action="store_true", help="記録終了時に自動でループ閉じ込みドリフト補正を実行")
     p_record.add_argument("--cols", type=int, default=DEFAULT_GRID_COLS, help="グリッド走査時の横マス数")
     p_record.add_argument("--rows", type=int, default=DEFAULT_GRID_ROWS, help="グリッド走査時の縦マス数")
     p_record.add_argument("--tare", action="store_true", help="測定前に環境磁界のゼロ点補正を実行する")
@@ -680,44 +810,42 @@ def main():
 
     # monitor サブコマンド
     p_mon = subparsers.add_parser("monitor", help="リアルタイムセンサー値モニター")
+    p_mon.add_argument("-t", "--tracking", choices=["pdr", "integral"], default="pdr", help="使用するトラッカー方式")
+    p_mon.add_argument("--step-length", type=float, default=DEFAULT_STEP_LENGTH, help="PDRの歩幅 [m]")
+    p_mon.add_argument("--step-threshold", type=float, default=DEFAULT_STEP_THRESHOLD, help="PDRの加速度閾値 [m/s^2]")
     p_mon.add_argument("--mock", action="store_true", help="モック値で表示")
 
     args = parser.parse_args()
-
-    # --mode と サブコマンド の統合判定
     mode = args.subcommand or args.mode
 
     if mode == "record":
-        output = getattr(args, "output", DEFAULT_CSV_PATH)
-        tracking = getattr(args, "tracking", "manual")
-        samples = getattr(args, "samples", DEFAULT_SAMPLES_PER_CELL)
-        interval = getattr(args, "interval", DEFAULT_STEP_INTERVAL)
-        s_interval = getattr(args, "sample_interval", DEFAULT_SAMPLE_INTERVAL)
-        cols = getattr(args, "cols", DEFAULT_GRID_COLS)
-        rows = getattr(args, "rows", DEFAULT_GRID_ROWS)
-        mock = getattr(args, "mock", False)
-        tare_flag = getattr(args, "tare", False)
         run_record(
-            output=output,
-            tracking_mode=tracking,
-            samples_per_cell=samples,
-            sample_interval=s_interval,
-            step_interval=interval,
-            grid_cols=cols,
-            grid_rows=rows,
-            use_mock=mock,
-            tare=tare_flag
+            output=getattr(args, "output", DEFAULT_CSV_PATH),
+            tracking_mode=getattr(args, "tracking", "pdr"),
+            samples_per_cell=getattr(args, "samples", DEFAULT_SAMPLES_PER_CELL),
+            sample_interval=getattr(args, "sample_interval", DEFAULT_SAMPLE_INTERVAL),
+            step_interval=getattr(args, "interval", DEFAULT_STEP_INTERVAL),
+            grid_cols=getattr(args, "cols", DEFAULT_GRID_COLS),
+            grid_rows=getattr(args, "rows", DEFAULT_GRID_ROWS),
+            step_length=getattr(args, "step_length", DEFAULT_STEP_LENGTH),
+            step_threshold=getattr(args, "step_threshold", DEFAULT_STEP_THRESHOLD),
+            use_mock=getattr(args, "mock", False),
+            tare=getattr(args, "tare", False),
+            loop_closure=getattr(args, "loop_closure", False)
         )
     elif mode == "visualize":
-        file_path = getattr(args, "file", None)
-        run_visualize(file_path=file_path)
+        run_visualize(file_path=getattr(args, "file", None))
     elif mode == "calibrate":
         run_calibration()
     elif mode == "tare":
         run_tare()
     elif mode == "monitor":
-        mock = getattr(args, "mock", False)
-        run_monitor(use_mock=mock)
+        run_monitor(
+            tracking_mode=getattr(args, "tracking", "pdr"),
+            use_mock=getattr(args, "mock", False),
+            step_length=getattr(args, "step_length", DEFAULT_STEP_LENGTH),
+            step_threshold=getattr(args, "step_threshold", DEFAULT_STEP_THRESHOLD)
+        )
     else:
         run_interactive_menu()
 
