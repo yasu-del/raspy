@@ -25,12 +25,14 @@ import time
 import math
 import argparse
 import random
+import shutil
 from datetime import datetime
 
 # モジュール検索パスに src ディレクトリを追加
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(BASE_DIR, "src")
 DATA_DIR = os.path.join(BASE_DIR, "data")
+ROOT_DATA_DIR = os.path.join(os.path.dirname(BASE_DIR), "data")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
@@ -462,7 +464,9 @@ def run_record(output=DEFAULT_CSV_PATH,
                         pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
                 elif tracking_mode == "camera":
                     if bg_camera:
-                        pos = bg_camera.get_position()
+                        raw_pos = bg_camera.get_position()
+                        # m → mm 単位に変換し、有効数字を抑える（小数点第1位まで）
+                        pos = tuple(round(v * 1000.0, 1) for v in raw_pos)
                     else:
                         pos = (0.0, 0.0, 0.0)
                 else:  # grid
@@ -483,8 +487,14 @@ def run_record(output=DEFAULT_CSV_PATH,
                     count += 1
                     b_tot = math.sqrt(sum(v**2 for v in mag_avg))
 
+                    pos_unit = "mm" if tracking_mode == "camera" else "m"
+                    pos_fmt = (
+                        f"({pos[0]:6.1f}, {pos[1]:6.1f}, {pos[2]:6.1f}){pos_unit}"
+                        if tracking_mode == "camera"
+                        else f"({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f}){pos_unit}"
+                    )
                     sys.stdout.write(
-                        f"\r[{count:4d}件] Pos:({pos[0]:5.2f}, {pos[1]:5.2f}, {pos[2]:5.2f})m | "
+                        f"\r[{count:4d}件] Pos:{pos_fmt} | "
                         f"|B|: {b_tot:6.2f}uT (Bx:{mag_avg[0]:5.1f}, By:{mag_avg[1]:5.1f}, Bz:{mag_avg[2]:5.1f}) "
                         f"std:±{max(mag_std):4.2f} "
                     )
@@ -510,10 +520,26 @@ def run_record(output=DEFAULT_CSV_PATH,
         if bg_camera:
             bg_camera.stop()
         recorder.flush()
+        saved_path = recorder.filename
+        if tracking_mode == "camera" and count > 0:
+            os.makedirs(ROOT_DATA_DIR, exist_ok=True)
+            print("\n\n記録が完了しました。保存するファイル名を指定してください。")
+            try:
+                fname = input(f"ファイル名 (保存先: {ROOT_DATA_DIR} / 空欄で自動命名): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                fname = ""
+            if not fname:
+                fname = f"camera_scan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            elif not fname.lower().endswith(".csv"):
+                fname += ".csv"
+            dest_path = os.path.join(ROOT_DATA_DIR, os.path.basename(fname))
+            shutil.move(recorder.filename, dest_path)
+            saved_path = dest_path
+
         print("\n\n" + "-" * 60)
         print("--- 記録を停止しました ---")
         print(f"合計 {count} 件のデータを保存しました。")
-        print(f"保存先: {recorder.filename}")
+        print(f"保存先: {saved_path}")
         print("-" * 60)
 
 
