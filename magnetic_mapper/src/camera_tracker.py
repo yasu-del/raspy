@@ -234,6 +234,7 @@ class CameraPositionTracker:
         # フレーム取得
         if frame is None:
             if not self.is_opened():
+                self._detected = False
                 return self.pos_x, self.pos_y, self.pos_z
             ret, frame = self._cap.read()
             if not ret or frame is None:
@@ -647,6 +648,14 @@ class BackgroundCameraTracker:
         """直近のフレームでマーカーが検出されたか。"""
         with self._lock:
             return self._tracker.is_detected()
+
+    def detected_position(self, max_age=0.25):
+        """検出状態と位置を同じフレームから取得し、古い座標を除外する。"""
+        with self._lock:
+            stamp = self._tracker._last_time
+            if not self._tracker.is_detected() or stamp is None or time.time() - stamp > max_age:
+                return None
+            return self._tracker.get_position()
 
     def reset(self, x=0.0, y=0.0, z=0.0):
         """位置をリセットする。"""

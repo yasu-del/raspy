@@ -331,6 +331,18 @@ def run_monitor(sensor=None, use_mock=False):
 # ==============================================================================
 # サブコマンド 3: 測定・データ記録 (record)
 # ==============================================================================
+def side_position(camera_position):
+    """カメラの右・下・手前を、測定空間の右・奥・上に変換する。"""
+    right, down, near = camera_position
+    return right, -near, -down
+
+
+def side_field(vector):
+    """センサーの正軸が右・上・手前を向く取り付けを想定。"""
+    right, up, near = vector
+    return right, -near, up
+
+
 def run_record(output=DEFAULT_CSV_PATH,
                tracking_mode="tracker",
                samples_per_cell=None,
@@ -341,7 +353,9 @@ def run_record(output=DEFAULT_CSV_PATH,
                use_mock=False,
                tare=False,
                camera_height_m=0.5,
-               marker_size_m=0.04):
+               marker_size_m=0.04,
+               camera_view="side",
+               marker_offset_m=0.03):
     """磁束密度と位置情報を高精度サンプリングしてCSVに記録"""
     if samples_per_cell is None:
         samples_per_cell = CAMERA_SAMPLES_PER_POINT if tracking_mode == "camera" else DEFAULT_SAMPLES_PER_CELL
@@ -390,10 +404,14 @@ def run_record(output=DEFAULT_CSV_PATH,
                 camera_id=0,
                 marker_id=0,
                 marker_size=marker_size_m,
+                marker_offset_y=marker_offset_m,
                 base_distance_m=camera_height_m,
             )
             bg_camera.start()
-            print(f"  ・トラッキングエンジン: USBカメラ + ArUcoマーカー追跡 (遠近法Z推定有効 / 基準高さ={camera_height_m:.2f}m)")
+            print(f"  ・ArUco追跡: {camera_view} / 基準距離={camera_height_m:.3f}m")
+            if camera_view == "side":
+                print("  ・横撮影: X=右、Y=奥、Z=上。センサーの正軸は右・上・手前を想定")
+            print("  ・マーカーの検出中のみ記録します。")
         except Exception as e:
             print(f"[エラー] USBカメラの起動に失敗しました: {e}")
             return
@@ -470,12 +488,13 @@ def run_record(output=DEFAULT_CSV_PATH,
                     else:
                         pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
                 elif tracking_mode == "camera":
-                    if bg_camera:
-                        raw_pos = bg_camera.get_position()
-                        # m → mm 単位に変換し、有効数字を抑える（小数点第1位まで）
-                        pos = tuple(round(v * 1000.0, 1) for v in raw_pos)
-                    else:
-                        pos = (0.0, 0.0, 0.0)
+                    raw_pos = bg_camera.detected_position()
+                    if raw_pos is None:
+                        time.sleep(0.02)
+                        continue
+                    if camera_view == "side":
+                        raw_pos = side_position(raw_pos)
+                    pos = tuple(round(v * 1000.0, 1) for v in raw_pos)
                 else:  # grid
                     pos = (cur_c, cur_r, 0.0)
 
@@ -490,6 +509,14 @@ def run_record(output=DEFAULT_CSV_PATH,
 
                 if stats is not None:
                     mag_avg, mag_std, mag_min, mag_max, n = stats
+                    if tracking_mode == "camera":
+                        if bg_camera.detected_position() is None:
+                            continue
+                        if camera_view == "side":
+                            mag_avg = side_field(mag_avg)
+                            mag_std = tuple(abs(v) for v in side_field(mag_std))
+                            mag_min, mag_max = ((mag_min[0], -mag_max[2], mag_min[1]),
+                                                (mag_max[0], -mag_min[2], mag_max[1]))
                     recorder.record(pos, mag_avg, n_samples=n, mag_std=mag_std, mag_min=mag_min, mag_max=mag_max)
                     count += 1
                     b_tot = math.sqrt(sum(v**2 for v in mag_avg))
@@ -665,13 +692,14 @@ def run_interactive_menu():
             t_mode = mode_map.get(t_choice, "manual")
 
             if t_mode == "camera":
-                h_str = input("カメラから基準面(Z=0)までの高さ [m] (空欄でデフォルト 0.5): ").strip()
+                view = "top" if input("カメラ配置 [Enter=横 / t=真上]: ").strip().lower() == "t" else "side"
+                h_str = input("カメラから初期マーカー面までの距離 [m] (空欄で0.5): ").strip()
                 try:
                     cam_h = float(h_str) if h_str else 0.5
                 except ValueError:
                     print("[警告] 無効な数値のためデフォルト 0.5m を使用します。")
                     cam_h = 0.5
-                run_record(tracking_mode=t_mode, camera_height_m=cam_h)
+                run_record(tracking_mode=t_mode, camera_height_m=cam_h, camera_view=view)
             else:
                 run_record(tracking_mode=t_mode)
         elif choice == "2":
@@ -727,7 +755,9 @@ def main():
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
     p_record.add_argument("--cols", type=int, default=DEFAULT_GRID_COLS, help="グリッド走査時の横マス数")
     p_record.add_argument("--rows", type=int, default=DEFAULT_GRID_ROWS, help="グリッド走査時の縦マス数")
-    p_record.add_argument("--camera-height", type=float, default=0.5, help="カメラ追跡時: カメラから基準面(Z=0)までの高さ [m] (デフォルト: 0.5)")
+    p_record.add_argument("--camera-view", choices=["side", "top"], default="side", help="横撮影 (既定) / 真上撮影")
+    p_record.add_argument("--camera-distance", "--camera-height", dest="camera_height", type=float, default=0.5, help="カメラから初期マーカー面までの距離 [m]")
+    p_record.add_argument("--marker-offset", type=float, default=0.03, help="マーカー中心からセンサー中心まで画像下向きの距離 [m]")
     p_record.add_argument("--marker-size", type=float, default=0.04, help="カメラ追跡時: ArUcoマーカーの一辺サイズ [m] (デフォルト: 0.04)")
     p_record.add_argument("--tare", action="store_true", help="測定前に環境磁界のゼロ点補正を実行する")
     p_record.add_argument("--mock", action="store_true", help="センサー実機を使わずモックで実行")
@@ -776,7 +806,9 @@ def main():
             use_mock=mock,
             tare=tare_flag,
             camera_height_m=cam_h,
-            marker_size_m=m_size
+            marker_size_m=m_size,
+            camera_view=getattr(args, "camera_view", "side"),
+            marker_offset_m=getattr(args, "marker_offset", 0.03)
         )
     elif mode == "visualize":
         file_path = getattr(args, "file", None) or getattr(args, "csv_path", None)

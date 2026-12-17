@@ -13,20 +13,26 @@ class Camera3D:
         self.yaw = math.pi / 4
         self.pitch = math.pi / 6
         self.distance = 30.0
+        self.side_view = False
         self.fov = 800.0
         self.center_x = 0
         self.center_y = 0
 
     def rotate(self, dx, dy):
+        self.side_view = False
         self.yaw -= dx * 0.01
         self.pitch += dy * 0.01
         self.pitch = max(-math.pi/2 + 0.01, min(math.pi/2 - 0.01, self.pitch))
 
     def zoom(self, delta):
         self.distance *= (1.0 - delta * 0.1)
-        self.distance = max(5.0, min(200.0, self.distance))
+        self.distance = max(5.0, self.distance)
 
     def project(self, x, y, z):
+        if self.side_view:
+            scale = self.fov / self.distance
+            return (self.center_x + x * scale, self.center_y - z * scale,
+                    max(0.21, self.distance + y))
         xy_cos, xy_sin = math.cos(self.yaw), math.sin(self.yaw)
         x1 = x * xy_cos - y * xy_sin
         y1 = x * xy_sin + y * xy_cos
@@ -200,6 +206,8 @@ class UnifiedMagneticVisualizer:
         for m in ["2D", "3D"]:
             tk.Radiobutton(row_mode, text=f"{m}モード", value=m, variable=self.mode_var, command=self.on_mode_change, font=("Helvetica", 9, "bold"), bg=t["BG_CARD"]).pack(side="left", padx=10)
 
+        ttk.Button(row_mode, text="側面 (XZ)", command=self.show_side_view).pack(side="left")
+
         file_card = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
         file_card.pack(fill="x", pady=(0, 10))
         ttk.Button(file_card, text="CSVを開く", command=self.load_csv_dialog, style="Accent.TButton").pack(fill="x", pady=(0, 5))
@@ -268,7 +276,16 @@ class UnifiedMagneticVisualizer:
         self.slider_vecscale3d.configure(state="disabled" if is_2d else "normal")
         self.update_selection_info()
 
+    def show_side_view(self):
+        self.mode_var.set("3D")
+        self.camera.yaw = 0.0
+        self.camera.pitch = -math.pi / 2
+        self.camera.side_view = True
+        self.on_mode_change()
+
     def on_mode_change(self):
+        if self.mode_var.get() == "2D":
+            self.camera.side_view = False
         self.canvas.delete("tooltip")
         self.update_control_states()
         self.redraw()
