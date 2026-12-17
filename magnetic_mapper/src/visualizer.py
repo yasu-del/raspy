@@ -6,6 +6,75 @@ from tkinter import messagebox
 import math
 import os
 import csv
+from itertools import product
+
+
+def estimate_field_lines(data):
+    """近傍の実測ベクトルを逆距離加重で補間し、両方向に磁力線をたどる。"""
+    axes = ('x', 'y', 'z')
+    bounds = [(min(d[k] for d in data), max(d[k] for d in data)) for k in axes]
+    span = max(hi - lo for lo, hi in bounds)
+    if not span:
+        return []
+    # 密に重複したサンプルに偏らないよう、小領域ごとに代表点を作る。
+    cell = span / 24
+    bins = {}
+    for d in data:
+        key = tuple(math.floor(d[k] / cell) for k in axes)
+        bins.setdefault(key, []).append(d)
+    samples = [tuple(sum(d[k] for d in group) / len(group)
+                     for k in (*axes, 'bx', 'by', 'bz')) for group in bins.values()]
+    reach = 4 * cell
+    neighbors = {}
+    for s in samples:
+        key = tuple(math.floor(p / reach) for p in s[:3])
+        for i, j, k in product((-1, 0, 1), repeat=3):
+            neighbors.setdefault((key[0]+i, key[1]+j, key[2]+k), []).append(s)
+
+    def trace(seed, sign):
+        path = []
+        p = seed
+        for _ in range(120):
+            key = tuple(math.floor(v / reach) for v in p)
+            bx = by = bz = 0.0
+            count = 0
+            for s in neighbors.get(key, ()):
+                dist = math.dist(p, s[:3])
+                if dist >= reach:
+                    continue
+                weight = (1 - dist / reach)**2 / max(dist, cell / 4)**2
+                bx += weight*s[3]
+                by += weight*s[4]
+                bz += weight*s[5]
+                count += 1
+            norm = math.hypot(bx, by, bz)
+            if count < 3 or not norm:
+                break
+            q = tuple(v + sign * cell * b / (2 * norm) for v, b in zip(p, (bx, by, bz)))
+            if any(v < lo or v > hi for v, (lo, hi) in zip(q, bounds)):
+                break
+            if len(path) > 3 and math.dist(q, path[-2]) < cell / 4:
+                break
+            path.append(q)
+            if len(path) > 6 and math.dist(q, seed) < cell / 2:
+                break
+            p = q
+        return path
+
+    lines = []
+    covered = set()
+    def region(p):
+        return tuple(round(v / (2 * cell)) for v in p)
+
+    for s in samples[::max(1, math.ceil(len(samples) / 64))]:
+        seed = s[:3]
+        if region(seed) in covered:
+            continue
+        line = trace(seed, -1)[::-1] + [seed] + trace(seed, 1)
+        if len(line) >= 5:
+            lines.append(line)
+            covered.update(map(region, line))
+    return lines
 
 class Camera3D:
     """3D空間上の視点操作・透視投影処理クラス"""
@@ -13,6 +82,7 @@ class Camera3D:
         self.yaw = math.pi / 4
         self.pitch = math.pi / 6
         self.distance = 30.0
+        self.zoom_factor = 1.0
         self.side_view = False
         self.fov = 800.0
         self.center_x = 0
@@ -25,8 +95,28 @@ class Camera3D:
         self.pitch = max(-math.pi/2 + 0.01, min(math.pi/2 - 0.01, self.pitch))
 
     def zoom(self, delta):
-        self.distance *= (1.0 - delta * 0.1)
-        self.distance = max(5.0, self.distance)
+        self.zoom_factor = max(0.05, min(10.0, self.zoom_factor * (1.0 - delta * 0.1)))
+
+    def fit(self, width, height, radius, arrow_px):
+        # 右の凡例と矢印の余白を確保し、回転しても測定範囲の外接球を収める。
+        plot_width = max(1, width - 105)
+        self.center_x, self.center_y = plot_width / 2, height / 2
+        available = max(1, min(plot_width, height) / 2 - arrow_px - 15)
+        ratio = self.fov / available
+        self.distance = max(1.0, radius * (ratio if self.side_view else math.hypot(1, ratio))
+                            * self.zoom_factor)
+
+    def vector_end(self, point, max_px, peak):
+        """強度を対数圧縮し、奥行き方向の短縮と矢印の方向を保つ。"""
+        mag = point['b_total']
+        x, y, z = point['x'], point['y'], point['z']
+        if not mag:
+            return self.project(x, y, z)
+        length = max_px * math.log1p(mag) / math.log1p(peak)
+        depth = self.distance if self.side_view else self.project(x, y, z)[2]
+        scale = length * depth / (self.fov * mag)
+        return self.project(x + point['bx'] * scale, y + point['by'] * scale,
+                            z + point['bz'] * scale)
 
     def project(self, x, y, z):
         if self.side_view:
@@ -139,7 +229,11 @@ class UnifiedMagneticVisualizer:
         self.loaded_file_path = file_path
 
         self.camera = Camera3D()
-        self.camera.distance = max(10.0, max_dist * 2.5)
+        self.radius = max_dist
+        self.side_radius = max(0.1, max(math.hypot(d['x'], d['z']) for d in new_data_3d))
+        self.peak = max(d['b_total'] for d in new_data_3d)
+        self.low = min(d['b_total'] for d in new_data_3d)
+        self.field_lines = None
         return "3D" if is_timestamp else "2D"
 
     def plot_field_lines(self):
@@ -153,7 +247,8 @@ class UnifiedMagneticVisualizer:
         self.vector_show_2d_var = tk.BooleanVar(value=True)
         self.text_show_2d_var = tk.BooleanVar(value=False)
         self.show_axes_3d_var = tk.BooleanVar(value=True)
-        self.vector_scale_3d_var = tk.DoubleVar(value=0.1)
+        self.lines_var = tk.BooleanVar(value=False)
+        self.vector_scale_3d_var = tk.DoubleVar(value=34)
         self.min_ut_var = tk.DoubleVar(value=20.0)
         self.max_ut_var = tk.DoubleVar(value=100.0)
 
@@ -218,8 +313,11 @@ class UnifiedMagneticVisualizer:
         color_card.pack(fill="x", pady=(0, 10))
         ttk.Label(color_card, text="可視化設定", style="Header.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
-        self.chk_auto = tk.Checkbutton(color_card, text="オートスケール（自動調整）", variable=self.autoscale_var, command=self.redraw, bg=t["BG_CARD"])
+        self.chk_auto = tk.Checkbutton(color_card, text="色の範囲を自動調整", variable=self.autoscale_var, command=self.redraw, bg=t["BG_CARD"])
         self.chk_auto.grid(row=1, column=0, columnspan=2, sticky="w")
+        self.chk_lines = tk.Checkbutton(color_card, text="推定磁力線", variable=self.lines_var,
+                                        command=self.redraw, bg=t["BG_CARD"])
+        self.chk_lines.grid(row=1, column=1, sticky="e")
 
         self.chk_vec2d = tk.Checkbutton(color_card, text="[2D] 磁気ベクトル表示", variable=self.vector_show_2d_var, command=self.redraw, bg=t["BG_CARD"])
         self.chk_vec2d.grid(row=2, column=0, columnspan=2, sticky="w")
@@ -230,8 +328,10 @@ class UnifiedMagneticVisualizer:
         self.chk_axes3d = tk.Checkbutton(color_card, text="[3D] XYZガイド軸を表示", variable=self.show_axes_3d_var, command=self.redraw, bg=t["BG_CARD"])
         self.chk_axes3d.grid(row=4, column=0, columnspan=2, sticky="w")
 
-        self.slider_vecscale3d = ttk.Scale(color_card, from_=0.01, to=2.0, variable=self.vector_scale_3d_var, command=lambda _: self.redraw())
-        self.slider_vecscale3d.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 6))
+        ttk.Label(color_card, text="矢印の長さ（対数）", style="Card.TLabel").grid(row=5, column=0, sticky="w")
+        self.slider_vecscale3d = ttk.Scale(color_card, from_=8, to=80, variable=self.vector_scale_3d_var, command=lambda _: self.redraw())
+        self.slider_vecscale3d.grid(row=5, column=1, sticky="ew", pady=(2, 6))
+        ttk.Button(color_card, text="全体表示", command=self.fit_view).grid(row=0, column=1, sticky="e")
 
         ttk.Label(color_card, text="最小 (uT):", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=2)
         tk.Spinbox(color_card, from_=0, to=1000, width=5, textvariable=self.min_ut_var, command=self.redraw).grid(row=6, column=1, sticky="e", pady=2)
@@ -273,10 +373,12 @@ class UnifiedMagneticVisualizer:
         self.chk_vec2d.configure(state="normal" if is_2d else "disabled")
         self.chk_txt2d.configure(state="normal" if is_2d else "disabled")
         self.chk_axes3d.configure(state="disabled" if is_2d else "normal")
+        self.chk_lines.configure(state="disabled" if is_2d else "normal")
         self.slider_vecscale3d.configure(state="disabled" if is_2d else "normal")
         self.update_selection_info()
 
     def show_side_view(self):
+        self.camera.zoom_factor = 1.0
         self.mode_var.set("3D")
         self.camera.yaw = 0.0
         self.camera.pitch = -math.pi / 2
@@ -290,15 +392,12 @@ class UnifiedMagneticVisualizer:
         self.update_control_states()
         self.redraw()
 
+    def fit_view(self):
+        self.camera.zoom_factor = 1.0
+        self.redraw()
+
     def get_color(self, val):
-        if self.autoscale_var.get():
-            if not self.measuring_data_3d: return self.THEME["BG_INPUT"]
-            vals = [d["b_total"] for d in self.measuring_data_3d]
-            min_val, max_val = min(vals), max(vals)
-            self.min_ut_var.set(round(min_val, 1))
-            self.max_ut_var.set(round(max_val, 1))
-        else:
-            min_val, max_val = self.min_ut_var.get(), self.max_ut_var.get()
+        min_val, max_val = self.min_ut_var.get(), self.max_ut_var.get()
 
         v = 0.5 if max_val == min_val else (val - min_val) / (max_val - min_val)
         v = max(0.0, min(1.0, v))
@@ -318,6 +417,9 @@ class UnifiedMagneticVisualizer:
         return f"#{int((r+m)*255):02x}{int((g+m)*255):02x}{int((b+m)*255):02x}"
 
     def redraw(self):
+        if self.autoscale_var.get() and self.measuring_data_3d:
+            self.min_ut_var.set(round(self.low, 1))
+            self.max_ut_var.set(round(self.peak, 1))
         if self.mode_var.get() == "2D": self.draw_2d_grid()
         else: self.draw_3d_scene()
         self.draw_colorbar()
@@ -386,19 +488,33 @@ class UnifiedMagneticVisualizer:
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         if w <= 1 or h <= 1 or not self.measuring_data_3d: return
 
-        self.camera.center_x, self.camera.center_y = w / 2, h / 2
+        radius = self.side_radius if self.camera.side_view else self.radius
+        max_px = self.vector_scale_3d_var.get()
+        self.camera.fit(w, h, radius, max_px * 1.25)
         render_list = []
+
+        if self.lines_var.get():
+            if self.field_lines is None:
+                self.field_lines = estimate_field_lines(self.measuring_data_3d)
+            if not self.field_lines:
+                self.canvas.create_text(12, 12, anchor="nw", fill=self.THEME["FG_MAIN"],
+                                        text="磁力線を推定できません。測定点を増やしてください。")
+            for line in self.field_lines:
+                projected = [self.camera.project(*p) for p in line]
+                if all(depth > 0.2 for _, _, depth in projected):
+                    self.canvas.create_line([(x, y) for x, y, _ in projected],
+                                            fill="#829ab1", width=1.5, tags="field_line")
 
         if self.show_axes_3d_var.get():
             px0, py0, z0 = self.camera.project(0, 0, 0)
-            for ax, ay, az, col in [(5,0,0,"#ff3b30"), (0,5,0,"#34c759"), (0,0,5,"#007aff")]:
+            a = 45 * self.camera.distance / self.camera.fov
+            for ax, ay, az, col in [(a,0,0,"#ff3b30"), (0,a,0,"#34c759"), (0,0,a,"#007aff")]:
                 px, py, z1 = self.camera.project(ax, ay, az)
                 render_list.append({'type': 'axis', 'depth': (z0+z1)/2, 'x1': px0, 'y1': py0, 'x2': px, 'y2': py, 'color': col})
 
-        scale = self.vector_scale_3d_var.get()
         for i, d in enumerate(self.measuring_data_3d):
             px1, py1, z1 = self.camera.project(d['x'], d['y'], d['z'])
-            px2, py2, z2 = self.camera.project(d['x'] + d['bx']*scale, d['y'] + d['by']*scale, d['z'] + d['bz']*scale)
+            px2, py2, z2 = self.camera.vector_end(d, max_px, self.peak)
             
             render_list.append({
                 'type': 'vector', 'depth': (z1+z2)/2, 'x1': px1, 'y1': py1, 'x2': px2, 'y2': py2, 
@@ -414,11 +530,13 @@ class UnifiedMagneticVisualizer:
             elif item['type'] == 'vector':
                 min_v, max_v = self.min_ut_var.get(), self.max_ut_var.get()
                 mag_ratio = max(0.4, min(2.5, 0.4 + 1.6 * ((item['b_total'] - min_v) / (max_v - min_v)) if max_v > min_v else 1.0))
-                depth_scale = max(0.5, min(4.0, 30.0 / item['depth']))
-                thickness = max(1.0, 2.0 * depth_scale * mag_ratio)
-
-                self.canvas.create_line(item['x1'], item['y1'], item['x2'], item['y2'], fill=item['color'], width=thickness, arrow=tk.LAST, 
-                                        arrowshape=(int(10*depth_scale*mag_ratio), int(12*depth_scale*mag_ratio), int(4*depth_scale*mag_ratio)))
+                thickness = 1.0 + mag_ratio
+                length = math.hypot(item['x2'] - item['x1'], item['y2'] - item['y1'])
+                if length > 2:
+                    head = min(10, length * 0.45)
+                    self.canvas.create_line(item['x1'], item['y1'], item['x2'], item['y2'],
+                                            fill=item['color'], width=thickness, arrow=tk.LAST,
+                                            arrowshape=(head * 0.8, head, head * 0.4))
                 r = thickness * 1.5
                 self.canvas.create_oval(item['x1']-r, item['y1']-r, item['x1']+r, item['y1']+r, fill=item['color'], outline="")
                 
