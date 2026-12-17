@@ -308,6 +308,12 @@ class UnifiedMagneticVisualizer:
         ttk.Button(file_card, text="CSVを開く", command=self.load_csv_dialog, style="Accent.TButton").pack(fill="x", pady=(0, 5))
         self.file_label = ttk.Label(file_card, text="ファイル未選択", wraplength=280)
         self.file_label.pack(anchor="w")
+        self.legacy_side = tk.BooleanVar(value=False)
+        self.legacy_check = tk.Checkbutton(
+            file_card, text="旧・横撮影CSVの磁場補正（−X → +Z）",
+            variable=self.legacy_side, command=self.toggle_legacy_side,
+            state="disabled", bg=t["BG_CARD"])
+        self.legacy_check.pack(anchor="w")
 
         color_card = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
         color_card.pack(fill="x", pady=(0, 10))
@@ -376,6 +382,16 @@ class UnifiedMagneticVisualizer:
         self.chk_lines.configure(state="disabled" if is_2d else "normal")
         self.slider_vecscale3d.configure(state="disabled" if is_2d else "normal")
         self.update_selection_info()
+
+    def toggle_legacy_side(self):
+        # 2Dと3Dで測定点を共有。CSV本体は変更せず、OFFで逆回転する。
+        correct = self.legacy_side.get()
+        for d in self.measuring_data_3d:
+            x, z = d['bx'], d['bz']
+            d['bx'], d['bz'] = (z, -x) if correct else (-z, x)
+        self.field_lines = None
+        self.update_selection_info()
+        self.redraw()
 
     def show_side_view(self):
         self.camera.zoom_factor = 1.0
@@ -656,6 +672,8 @@ class UnifiedMagneticVisualizer:
     def _load_file(self, file_path):
         try:
             self.mode_var.set(self._parse_csv(file_path))
+            self.legacy_side.set(False)
+            self.legacy_check.configure(state="normal" if self.mode_var.get() == "3D" else "disabled")
             self.file_label.configure(text=os.path.basename(file_path))
             self.selected_cell = (0, 0)
             self.selected_3d_index = None

@@ -338,9 +338,9 @@ def side_position(camera_position):
 
 
 def side_field(vector):
-    """センサーの正軸が右・上・手前を向く取り付けを想定。"""
-    right, up, near = vector
-    return right, -near, up
+    """センサーがマーカー下にある配置。正軸は下・右・手前と仮定する。"""
+    down, right, near = vector
+    return right, -near, -down
 
 
 def sample_camera_point(camera, sensor, view, samples, interval):
@@ -440,7 +440,7 @@ def run_record(output=DEFAULT_CSV_PATH,
             bg_camera.start()
             print(f"  ・ArUco追跡: {camera_view} / 基準距離={camera_height_m:.3f}m")
             if camera_view == "side":
-                print("  ・横撮影: X=右、Y=奥、Z=上。センサーの正軸は右・上・手前を想定")
+                print("  ・横撮影: X=右、Y=奥、Z=上。センサーの正軸は下・右・手前を想定")
             print("  ・マーカーの検出中のみ記録します。")
         except Exception as e:
             print(f"[エラー] USBカメラの起動に失敗しました: {e}")

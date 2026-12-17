@@ -12,6 +12,11 @@ import numpy as np
 
 
 class SideCameraTest(unittest.TestCase):
+    def test_side_field_axes(self):
+        self.assertEqual(main.side_field((-100, 0, 0)), (0, 0, 100))
+        self.assertEqual(main.side_field((0, 100, 0)), (100, 0, 0))
+        self.assertEqual(main.side_field((0, 0, 100)), (0, -100, 0))
+
     def test_upright_marker_retry_restores_original_coordinates(self):
         frame = np.zeros((480, 640), dtype=np.uint8)
         frame[100, 200] = 255
@@ -52,7 +57,7 @@ class SideCameraTest(unittest.TestCase):
     def test_record_views_and_dropouts(self):
         point = (0.012, 0.030, -0.01)
         stats = ((1, 2, 3), (0, 0, 0), (1, 2, 3), (1, 2, 3), 1)
-        for view, expected in [('side', [12, 10, -30, 1, -3, 2]),
+        for view, expected in [('side', [12, 10, -30, 2, -3, -1]),
                                ('top', [12, 30, -10, 1, 2, 3])]:
             with self.subTest(view=view), TemporaryDirectory() as directory, \
                     patch.object(main, 'DATA_DIR', directory), \
