@@ -116,7 +116,8 @@ class UnifiedMagneticVisualizer:
                     max_r, max_c = max(max_r, r), max(max_c, c)
                 except ValueError: pass
 
-        if not new_data_3d: return
+        if not new_data_3d:
+            raise ValueError(f"有効な測定データがありません: {file_path}")
 
         cx = sum(d['orig_x'] for d in new_data_3d) / len(new_data_3d)
         cy = sum(d['orig_y'] for d in new_data_3d) / len(new_data_3d)
@@ -133,6 +134,7 @@ class UnifiedMagneticVisualizer:
 
         self.camera = Camera3D()
         self.camera.distance = max(10.0, max_dist * 2.5)
+        return "3D" if is_timestamp else "2D"
 
     def plot_field_lines(self):
         self.root = tk.Tk()
@@ -518,7 +520,7 @@ class UnifiedMagneticVisualizer:
 
     def _load_file(self, file_path):
         try:
-            self._parse_csv(file_path)
+            self.mode_var.set(self._parse_csv(file_path))
             self.file_label.configure(text=os.path.basename(file_path))
             self.selected_cell = (0, 0)
             self.selected_3d_index = None

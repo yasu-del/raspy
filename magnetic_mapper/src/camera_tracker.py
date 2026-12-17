@@ -55,7 +55,7 @@ except ImportError:
 # ==============================================================================
 # ArUco辞書・検出器の初期化（OpenCVバージョン互換）
 # ==============================================================================
-def _create_aruco_detector(dictionary_id=cv2.aruco.DICT_4X4_50):
+def _create_aruco_detector(dictionary_id=None):
     """OpenCV 4.7+ と 4.6以前の両方に対応したArUco検出器を生成する。
 
     Returns:
@@ -63,6 +63,8 @@ def _create_aruco_detector(dictionary_id=cv2.aruco.DICT_4X4_50):
             - OpenCV 4.7+: (dictionary, ArucoDetector)
             - OpenCV 4.6-: (dictionary, DetectorParameters)
     """
+    if dictionary_id is None:
+        dictionary_id = cv2.aruco.DICT_4X4_50
     dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
 
     # OpenCV 4.7+ では ArucoDetector クラスが導入された

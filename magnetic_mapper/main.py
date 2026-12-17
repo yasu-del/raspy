@@ -545,27 +545,39 @@ def run_record(output=DEFAULT_CSV_PATH,
 # ==============================================================================
 # サブコマンド 4: 可視化 (visualize)
 # ==============================================================================
+def resolve_visualize_csv(file_path=None):
+    """明示されたファイルを優先し、未指定時だけ既定のCSVを探す。"""
+    if file_path:
+        path = os.path.expanduser(os.fspath(file_path).strip().strip('"').strip("'"))
+        candidates = [path]
+        if not os.path.isabs(path):
+            candidates.append(os.path.join(BASE_DIR, path))
+            if not os.path.dirname(path):
+                candidates.append(os.path.join(DATA_DIR, path))
+        if not os.path.splitext(path)[1]:
+            candidates.extend([p + ".csv" for p in candidates])
+    else:
+        candidates = [os.path.join(DATA_DIR, name) for name in
+                      ("recorded_data.csv", "magnetic_data.csv", "test_run.csv")]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    if file_path:
+        raise FileNotFoundError(f"指定されたCSVが見つかりません: {file_path} (保存先: {DATA_DIR})")
+    return None
+
+
 def run_visualize(file_path=None):
     """磁気マッピングビジュアライザ (GUI) を起動"""
     print("\n" + "=" * 60)
     print("   磁力線マッピング・可視化 (Visualize)")
     print("=" * 60)
 
-    # 読み込むCSVの探索
-    candidates = []
-    if file_path:
-        candidates.append(file_path)
-    candidates.extend([
-        os.path.join(DATA_DIR, "recorded_data.csv"),
-        os.path.join(DATA_DIR, "magnetic_data.csv"),
-        os.path.join(DATA_DIR, "test_run.csv")
-    ])
-
-    target_file = None
-    for cand in candidates:
-        if os.path.exists(cand):
-            target_file = cand
-            break
+    try:
+        target_file = resolve_visualize_csv(file_path)
+    except FileNotFoundError as exc:
+        print(f"[エラー] {exc}")
+        return
 
     if target_file:
         print(f"読み込み対象ファイル: {target_file}")
@@ -713,7 +725,9 @@ def main():
 
     # visualize サブコマンド
     p_vis = subparsers.add_parser("visualize", help="磁力線・マップ可視化GUI")
-    p_vis.add_argument("-f", "--file", default=None, help="読み込むCSVファイルパス")
+    vis_files = p_vis.add_mutually_exclusive_group()
+    vis_files.add_argument("-f", "--file", help="読み込むCSVファイルパス")
+    vis_files.add_argument("csv_path", nargs="?", help="CSVパスまたはdata内のファイル名")
 
     # calibrate サブコマンド
     subparsers.add_parser("calibrate", help="BNO055 キャリブレーション支援・プロファイル保存")
@@ -756,7 +770,7 @@ def main():
             marker_size_m=m_size
         )
     elif mode == "visualize":
-        file_path = getattr(args, "file", None)
+        file_path = getattr(args, "file", None) or getattr(args, "csv_path", None)
         run_visualize(file_path=file_path)
     elif mode == "calibrate":
         run_calibration()
