@@ -32,7 +32,6 @@ from datetime import datetime
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(BASE_DIR, "src")
 DATA_DIR = os.path.join(BASE_DIR, "data")
-ROOT_DATA_DIR = os.path.join(os.path.dirname(BASE_DIR), "data")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
@@ -522,17 +521,17 @@ def run_record(output=DEFAULT_CSV_PATH,
         recorder.flush()
         saved_path = recorder.filename
         if tracking_mode == "camera" and count > 0:
-            os.makedirs(ROOT_DATA_DIR, exist_ok=True)
+            os.makedirs(DATA_DIR, exist_ok=True)
             print("\n\n記録が完了しました。保存するファイル名を指定してください。")
             try:
-                fname = input(f"ファイル名 (保存先: {ROOT_DATA_DIR} / 空欄で自動命名): ").strip()
+                fname = input(f"ファイル名 (保存先: {DATA_DIR} / 空欄で自動命名): ").strip()
             except (EOFError, KeyboardInterrupt):
                 fname = ""
             if not fname:
                 fname = f"camera_scan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             elif not fname.lower().endswith(".csv"):
                 fname += ".csv"
-            dest_path = os.path.join(ROOT_DATA_DIR, os.path.basename(fname))
+            dest_path = os.path.join(DATA_DIR, os.path.basename(fname))
             shutil.move(recorder.filename, dest_path)
             saved_path = dest_path
 
