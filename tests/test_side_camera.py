@@ -7,9 +7,33 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from magnetic_mapper import main
+from magnetic_mapper.src import camera_tracker as ct
+import numpy as np
 
 
 class SideCameraTest(unittest.TestCase):
+    def test_upright_marker_retry_restores_original_coordinates(self):
+        frame = np.zeros((480, 640), dtype=np.uint8)
+        frame[100, 200] = 255
+        # 元画像の中心 (350, 220)、一辺40px。回転後の四隅を返す。
+        rotated = np.array([[[279, 330], [279, 370], [239, 370], [239, 330]]],
+                           dtype=np.float32)
+        with patch.object(ct, '_CV2_AVAILABLE', True), patch.object(ct, '_detect_markers') as detect:
+            detect.side_effect = [([], None), ([rotated], np.array([[0]]))]
+            tracker = ct.CameraPositionTracker()
+            pos = tracker.update_position(frame=frame)
+            self.assertTrue(tracker.is_detected())
+            self.assertEqual(detect.call_args.args[0][200, 379], 255)
+            np.testing.assert_allclose(main.side_position(pos), (0.030, 0, -0.010))
+
+    def test_sensor_follows_printed_bottom_edge(self):
+        with patch.object(ct, '_CV2_AVAILABLE', True):
+            tracker = ct.CameraPositionTracker()
+        corners = np.array([[0, 0], [40, 0], [40, 40], [0, 40]], dtype=float)
+        for turn, expected in enumerate([(0, .03), (-.03, 0), (0, -.03), (.03, 0)]):
+            np.testing.assert_allclose(tracker._sensor_offset(np.roll(corners, -turn, axis=0)),
+                                       expected)
+
     def test_missing_marker_and_sensor_error(self):
         camera = Mock()
         camera.detected_position.return_value = None

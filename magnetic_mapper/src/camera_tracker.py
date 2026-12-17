@@ -124,7 +124,7 @@ class CameraPositionTracker:
             camera_id (int): USBカメラのデバイスID（通常 0）。
             marker_id (int): 追跡対象のArUcoマーカーID（デフォルト 0）。
             marker_size (float): ArUcoマーカーの一辺の物理サイズ [m]（デフォルト 4cm）。
-            marker_offset_y (float): マーカー中心からセンサーへのY方向オフセット [m]。
+            marker_offset_y (float): マーカー中心から印刷の下辺側への距離 [m]。
                 マーカーがセンサーの -Y 方向に 3cm の位置にあるため、
                 センサー位置 = マーカー位置 + (0, +0.03, 0) → デフォルト 0.03。
             pixels_per_meter (float | None): 基準面(Z=0)における1メートルあたりのピクセル数。
@@ -250,16 +250,7 @@ class CameraPositionTracker:
             gray = frame
 
         # ArUcoマーカー検出
-        corners, ids = _detect_markers(
-            gray, self._aruco_dict, self._aruco_detector
-        )
-
-        # 横撮影で小さく写る場合に、拡大して再検出し元画像の座標に戻す。
-        if (ids is None or len(ids) == 0) and gray.shape[1] <= 800:
-            enlarged = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
-            corners, ids = _detect_markers(enlarged, self._aruco_dict, self._aruco_detector)
-            if ids is not None:
-                corners = [(pts + 0.5) / 2 - 0.5 for pts in corners]
+        corners, ids = self._find_marker(gray)
 
         if ids is None or len(ids) == 0:
             self.status = f"ArUco 4x4_50 ID={self._marker_id} 未検出。黒枠全体をカメラに正対させてください"
@@ -321,8 +312,9 @@ class CameraPositionTracker:
         marker_y = (center_px[1] - self._origin_px[1]) / current_ppm
 
         # マーカー位置にオフセットを加えてセンサー位置を計算
-        self.pos_x = marker_x + self._marker_offset[0]
-        self.pos_y = marker_y + self._marker_offset[1]
+        dx, dy = self._sensor_offset(marker_corners)
+        self.pos_x = marker_x + dx
+        self.pos_y = marker_y + dy
         self.pos_z = pos_z
 
         self._detected = True
@@ -389,9 +381,7 @@ class CameraPositionTracker:
             return False
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        corners, ids = _detect_markers(
-            gray, self._aruco_dict, self._aruco_detector
-        )
+        corners, ids = self._find_marker(gray)
 
         if ids is None:
             print("[CameraTracker] マーカーが検出されませんでした。")
@@ -405,8 +395,7 @@ class CameraPositionTracker:
                 self._origin_px = (float(center[0]), float(center[1]))
                 if avg_side_px > 0:
                     self._base_marker_px = avg_side_px
-                self.pos_x = self._marker_offset[0]
-                self.pos_y = self._marker_offset[1]
+                self.pos_x, self.pos_y = self._sensor_offset(marker_corners)
                 self.pos_z = 0.0
                 print(f"[CameraTracker] 原点設定完了: "
                       f"pixel=({self._origin_px[0]:.0f}, {self._origin_px[1]:.0f}), "
@@ -475,6 +464,36 @@ class CameraPositionTracker:
     # ------------------------------------------------------------------
     # 内部メソッド
     # ------------------------------------------------------------------
+    def _find_marker(self, gray):
+        def detect(image):
+            return _detect_markers(image, self._aruco_dict, self._aruco_detector)
+
+        corners, ids = detect(gray)
+        if ids is not None and self._marker_id in ids:
+            return corners, ids
+
+        # 正立時の下側が左に来るよう時計回りに90度回転。四隅の順番は維持する。
+        rotated = np.ascontiguousarray(np.rot90(gray, -1))
+        points, found = detect(rotated)
+        if found is not None and self._marker_id in found:
+            return [np.stack((p[..., 1], gray.shape[0] - 1 - p[..., 0]), axis=-1)
+                    for p in points], found
+
+        if gray.shape[1] <= 800:
+            enlarged = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+            points, found = detect(enlarged)
+            if found is not None and len(found):
+                return [(p + 0.5) / 2 - 0.5 for p in points], found
+        return corners, ids
+
+    def _sensor_offset(self, corners):
+        # ArUcoの印刷方向で上辺中央から下辺中央へ向かう単位ベクトル。
+        down = corners[3] - corners[0] + corners[2] - corners[1]
+        length = np.linalg.norm(down)
+        if length == 0:
+            raise ValueError("マーカーの上下方向を判定できません")
+        return tuple(float(v) * self._marker_offset[1] for v in down / length)
+
     @staticmethod
     def _calc_marker_side_px(marker_corners):
         """マーカーの4辺の平均ピクセル長さを算出する。"""
@@ -527,9 +546,7 @@ class CameraPositionTracker:
             return None, False
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        corners, ids = _detect_markers(
-            gray, self._aruco_dict, self._aruco_detector
-        )
+        corners, ids = self._find_marker(gray)
 
         detected = False
         if ids is not None:
