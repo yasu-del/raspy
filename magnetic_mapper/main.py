@@ -395,7 +395,7 @@ def run_record(output=DEFAULT_CSV_PATH,
     else:
         simple_tracker = PositionTracker()
 
-    recorder = DataRecorder(filename=output)
+    recorder = DataRecorder(filename=output, camera_mode=tracking_mode == "camera")
 
     print(f"  ・保存先ファイル   : {recorder.filename}")
     print(f"  ・トラッキング方式 : {tracking_mode}")

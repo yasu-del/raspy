@@ -17,6 +17,7 @@ class DataRecorder:
     DEFAULT_MAX_RANGE_THRESHOLD = 20.0   # サンプル内 (max - min) の許容上限 [μT]
     DEFAULT_RELATIVE_STD_RATIO = 0.05    # 強磁場対応: 磁束密度に対する標準偏差の相対許容率 (5%)
     DEFAULT_RELATIVE_RANGE_RATIO = 0.15  # 強磁場対応: 磁束密度に対するレンジの相対許容率 (15%)
+    CAMERA_HEADER = ['timestamp', 'x', 'y', 'z', 'bx', 'by', 'bz']
     CSV_HEADER = [
         'r', 'c',
         'bx', 'by', 'bz', 'b_total',
@@ -41,9 +42,11 @@ class DataRecorder:
                  spike_threshold=DEFAULT_SPIKE_THRESHOLD,
                  max_range_threshold=DEFAULT_MAX_RANGE_THRESHOLD,
                  relative_std_ratio=DEFAULT_RELATIVE_STD_RATIO,
-                 relative_range_ratio=DEFAULT_RELATIVE_RANGE_RATIO):
+                 relative_range_ratio=DEFAULT_RELATIVE_RANGE_RATIO,
+                 camera_mode=False):
         """
         Args:
+            camera_mode            : True なら3次元座標を含む7列の時系列CSVを保存。
             filename               : 出力CSVファイルパス。省略時は data/recorded_data.csv。
             buffer_size            : バッファサイズ（1なら即時ファイル書き込み）。
             on_record_callback     : リアルタイム処理用の通知コールバック関数。
@@ -78,10 +81,13 @@ class DataRecorder:
         # 誤差低減フィルタ関連のパラメータ
         self.reliable_std_threshold = reliable_std_threshold
         self.filter_unreliable = filter_unreliable
-        self.enable_ema = enable_ema
+        self.camera_mode = camera_mode
+        self.csv_header = self.CAMERA_HEADER if camera_mode else self.CSV_HEADER
+        # カメラの各測定を独立に保持し、同じXYで高さの違う点を混ぜない。
+        self.enable_ema = enable_ema and not camera_mode
         self.ema_alpha = max(0.01, min(1.0, ema_alpha))
         self.ema_pos_threshold = max(0.0, ema_pos_threshold)
-        self.enable_cell_merging = enable_cell_merging
+        self.enable_cell_merging = enable_cell_merging and not camera_mode
         self.cell_resolution = cell_resolution
         self.deduplicate_csv_rows = deduplicate_csv_rows
         self.spike_threshold = spike_threshold
@@ -105,7 +111,7 @@ class DataRecorder:
         # 初期化時にファイルを新規作成し、ヘッダーを書き込む
         with open(self.filename, mode='w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(self.CSV_HEADER)
+            writer.writerow(self.csv_header)
 
     def _snap_coord(self, val):
         """同一セル判定用に座標を解像度単位へ丸める。"""
@@ -118,7 +124,7 @@ class DataRecorder:
         tmp_path = f"{self.filename}.tmp"
         with open(tmp_path, mode='w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(self.CSV_HEADER)
+            writer.writerow(self.csv_header)
             writer.writerows(self._rows)
         os.replace(tmp_path, self.filename)
         self.buffer.clear()
@@ -147,6 +153,10 @@ class DataRecorder:
 
         c = float(position[0])  # pos_x
         r = float(position[1])  # pos_y
+        if self.camera_mode:
+            z = float(position[2])
+            if not math.isfinite(z):
+                return False
         bx = float(mag_vector[0]) - float(offset_tare[0])
         by = float(mag_vector[1]) - float(offset_tare[1])
         bz = float(mag_vector[2]) - float(offset_tare[2])
@@ -263,17 +273,20 @@ class DataRecorder:
             self.prev_mag = (bx, by, bz)
             self.prev_pos = (c, r)
 
-        row = [
-            r, c,
-            round(bx, 4), round(by, 4), round(bz, 4), round(b_total, 4),
-            n_samples,
-            round(bx_std, 4), round(by_std, 4), round(bz_std, 4),
-            round(bx_min, 4), round(bx_max, 4),
-            round(by_min, 4), round(by_max, 4),
-            round(bz_min, 4), round(bz_max, 4),
-            is_reliable,
-            timestamp
-        ]
+        field = [round(bx, 4), round(by, 4), round(bz, 4)]
+        if self.camera_mode:
+            row = [timestamp, c, r, z, *field]
+        else:
+            row = [
+                r, c, *field, round(b_total, 4),
+                n_samples,
+                round(bx_std, 4), round(by_std, 4), round(bz_std, 4),
+                round(bx_min, 4), round(bx_max, 4),
+                round(by_min, 4), round(by_max, 4),
+                round(bz_min, 4), round(bz_max, 4),
+                is_reliable,
+                timestamp
+            ]
 
         if is_existing_cell_update:
             # 同一セルの再測定時はCSV上の重複行を増やさず、統合済みの行で差し替える
