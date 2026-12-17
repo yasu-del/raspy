@@ -172,6 +172,7 @@ class CameraPositionTracker:
 
         # 検出の信頼性フラグ
         self._detected = False
+        self.status = "カメラの最初のフレームを待っています"
         self._last_time = None
 
         # カメラ・ArUco検出器（start() で初期化）
@@ -229,9 +230,9 @@ class CameraPositionTracker:
             tuple[float, float, float]: 世界座標系での推定位置 (x, y, z) [m]。
                 マーカーが検出できなかった場合は前回の位置を返す。
         """
-        now = timestamp if timestamp is not None else time.time()
-
         # フレーム取得
+        self._detected = False
+        self.status = "カメラ映像を取得できません"
         if frame is None:
             if not self.is_opened():
                 self._detected = False
@@ -241,6 +242,7 @@ class CameraPositionTracker:
                 self._detected = False
                 return self.pos_x, self.pos_y, self.pos_z
 
+        now = timestamp if timestamp is not None else time.time()
         # グレースケール変換
         if len(frame.shape) == 3:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -252,7 +254,15 @@ class CameraPositionTracker:
             gray, self._aruco_dict, self._aruco_detector
         )
 
+        # 横撮影で小さく写る場合に、拡大して再検出し元画像の座標に戻す。
+        if (ids is None or len(ids) == 0) and gray.shape[1] <= 800:
+            enlarged = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+            corners, ids = _detect_markers(enlarged, self._aruco_dict, self._aruco_detector)
+            if ids is not None:
+                corners = [(pts + 0.5) / 2 - 0.5 for pts in corners]
+
         if ids is None or len(ids) == 0:
+            self.status = f"ArUco 4x4_50 ID={self._marker_id} 未検出。黒枠全体をカメラに正対させてください"
             self._detected = False
             return self.pos_x, self.pos_y, self.pos_z
 
@@ -264,6 +274,7 @@ class CameraPositionTracker:
                 break
 
         if marker_corners is None:
+            self.status = f"マーカーID不一致: 検出={ids.flatten().tolist()} 指定={self._marker_id}"
             self._detected = False
             return self.pos_x, self.pos_y, self.pos_z
 
@@ -276,6 +287,7 @@ class CameraPositionTracker:
             self._auto_calibrate_from_marker(marker_corners)
 
         if self._pixels_per_meter is None or self._pixels_per_meter <= 0:
+            self.status = "マーカーサイズを確認してください"
             self._detected = False
             return self.pos_x, self.pos_y, self.pos_z
 
@@ -314,6 +326,7 @@ class CameraPositionTracker:
         self.pos_z = pos_z
 
         self._detected = True
+        self.status = f"ID={self._marker_id} 検出済み"
         self._last_time = now
 
         return self.pos_x, self.pos_y, self.pos_z
@@ -627,9 +640,11 @@ class BackgroundCameraTracker:
             start_t = time.time()
             try:
                 with self._lock:
-                    self._tracker.update_position(timestamp=start_t)
+                    self._tracker.update_position()
             except Exception as e:
-                print(f"[BackgroundCameraTracker] エラー: {e}")
+                with self._lock:
+                    self._tracker._detected = False
+                    self._tracker.status = f"追跡エラー: {e}"
 
             elapsed = time.time() - start_t
             sleep_t = max(0.001, self._interval - elapsed)
@@ -653,9 +668,16 @@ class BackgroundCameraTracker:
         """検出状態と位置を同じフレームから取得し、古い座標を除外する。"""
         with self._lock:
             stamp = self._tracker._last_time
-            if not self._tracker.is_detected() or stamp is None or time.time() - stamp > max_age:
+            if not self._tracker.is_detected() or stamp is None:
+                return None
+            if time.time() - stamp > max_age:
+                self._tracker.status = "カメラ画像の処理が遅れています"
                 return None
             return self._tracker.get_position()
+
+    def tracking_status(self):
+        with self._lock:
+            return self._tracker.status
 
     def reset(self, x=0.0, y=0.0, z=0.0):
         """位置をリセットする。"""

@@ -343,6 +343,35 @@ def side_field(vector):
     return right, -near, up
 
 
+def sample_camera_point(camera, sensor, view, samples, interval):
+    """検出中の位置と磁場だけを組にし、追跡が途切れたらその時点で集計する。"""
+    positions, fields = [], []
+    reason = "マーカー未検出"
+    for _ in range(samples):
+        pos = camera.detected_position()
+        if pos is None:
+            reason = camera.tracking_status()
+            break
+        if view == "side":
+            pos = side_position(pos)
+        mm = tuple(v * 1000 for v in pos)
+        if sensor is None:
+            reading = sample_mock_magnetic_stats(mm[0], mm[1], n=1, interval=interval,
+                                                  tare_offset=GLOBAL_TARE_OFFSET)
+        else:
+            reading = sample_sensor_magnetic_stats(sensor, n=1, interval=interval,
+                                                    tare_offset=GLOBAL_TARE_OFFSET)
+        if reading is None:
+            reason = "マーカー検出済み。BNO055の磁場を読み取れません"
+            continue
+        positions.append(mm)
+        fields.append(side_field(reading[0]) if view == "side" else reading[0])
+    if not fields:
+        return None, None, reason
+    center = tuple(round(sum(axis) / len(positions), 1) for axis in zip(*positions))
+    return center, compute_stats(*zip(*fields)), None
+
+
 def run_record(output=DEFAULT_CSV_PATH,
                tracking_mode="tracker",
                samples_per_cell=None,
@@ -355,7 +384,8 @@ def run_record(output=DEFAULT_CSV_PATH,
                camera_height_m=0.5,
                marker_size_m=0.04,
                camera_view="side",
-               marker_offset_m=0.03):
+               marker_offset_m=0.03,
+               camera_id=0, marker_id=0):
     """磁束密度と位置情報を高精度サンプリングしてCSVに記録"""
     if samples_per_cell is None:
         samples_per_cell = CAMERA_SAMPLES_PER_POINT if tracking_mode == "camera" else DEFAULT_SAMPLES_PER_CELL
@@ -401,8 +431,8 @@ def run_record(output=DEFAULT_CSV_PATH,
             return
         try:
             bg_camera = BackgroundCameraTracker(
-                camera_id=0,
-                marker_id=0,
+                camera_id=camera_id,
+                marker_id=marker_id,
                 marker_size=marker_size_m,
                 marker_offset_y=marker_offset_m,
                 base_distance_m=camera_height_m,
@@ -437,6 +467,7 @@ def run_record(output=DEFAULT_CSV_PATH,
     print("  ・中断・終了方法   : Ctrl+C を押すと保存を完了して安全に終了します\n")
 
     count = 0
+    next_warning = 0.0
     cur_c, cur_r = 0, 0
 
     try:
@@ -488,36 +519,34 @@ def run_record(output=DEFAULT_CSV_PATH,
                     else:
                         pos = (cur_c * 0.5, cur_r * 0.5, 0.0)
                 elif tracking_mode == "camera":
-                    raw_pos = bg_camera.detected_position()
-                    if raw_pos is None:
+                    pos, stats, reason = sample_camera_point(
+                        bg_camera, None if use_mock else sensor, camera_view,
+                        samples_per_cell, sample_interval)
+                    if stats is None:
+                        if time.monotonic() >= next_warning:
+                            print(f"\n[記録待ち] {reason}", flush=True)
+                            next_warning = time.monotonic() + 2.0
                         time.sleep(0.02)
                         continue
-                    if camera_view == "side":
-                        raw_pos = side_position(raw_pos)
-                    pos = tuple(round(v * 1000.0, 1) for v in raw_pos)
                 else:  # grid
                     pos = (cur_c, cur_r, 0.0)
 
-                if not use_mock and sensor is not None:
+                if tracking_mode != "camera" and not use_mock and sensor is not None:
                     stats = sample_sensor_magnetic_stats(sensor, n=samples_per_cell,
                                                          interval=sample_interval,
                                                          tare_offset=GLOBAL_TARE_OFFSET)
-                else:
+                elif tracking_mode != "camera":
                     stats = sample_mock_magnetic_stats(pos[0], pos[1], n=samples_per_cell,
                                                        interval=sample_interval,
                                                        tare_offset=GLOBAL_TARE_OFFSET)
 
                 if stats is not None:
                     mag_avg, mag_std, mag_min, mag_max, n = stats
-                    if tracking_mode == "camera":
-                        if bg_camera.detected_position() is None:
+                    if not recorder.record(pos, mag_avg, n_samples=n, mag_std=mag_std,
+                                           mag_min=mag_min, mag_max=mag_max):
+                        if tracking_mode == "camera":
+                            print("\n[記録除外] 座標または磁場が不正です")
                             continue
-                        if camera_view == "side":
-                            mag_avg = side_field(mag_avg)
-                            mag_std = tuple(abs(v) for v in side_field(mag_std))
-                            mag_min, mag_max = ((mag_min[0], -mag_max[2], mag_min[1]),
-                                                (mag_max[0], -mag_min[2], mag_max[1]))
-                    recorder.record(pos, mag_avg, n_samples=n, mag_std=mag_std, mag_min=mag_min, mag_max=mag_max)
                     count += 1
                     b_tot = math.sqrt(sum(v**2 for v in mag_avg))
 
@@ -756,6 +785,8 @@ def main():
     p_record.add_argument("--cols", type=int, default=DEFAULT_GRID_COLS, help="グリッド走査時の横マス数")
     p_record.add_argument("--rows", type=int, default=DEFAULT_GRID_ROWS, help="グリッド走査時の縦マス数")
     p_record.add_argument("--camera-view", choices=["side", "top"], default="side", help="横撮影 (既定) / 真上撮影")
+    p_record.add_argument("--camera-id", type=int, default=0, help="カメラ番号 (既定 0)")
+    p_record.add_argument("--marker-id", type=int, choices=range(50), metavar="ID", default=0, help="ArUco 4x4_50 のID (既定 0)")
     p_record.add_argument("--camera-distance", "--camera-height", dest="camera_height", type=float, default=0.5, help="カメラから初期マーカー面までの距離 [m]")
     p_record.add_argument("--marker-offset", type=float, default=0.03, help="マーカー中心からセンサー中心まで画像下向きの距離 [m]")
     p_record.add_argument("--marker-size", type=float, default=0.04, help="カメラ追跡時: ArUcoマーカーの一辺サイズ [m] (デフォルト: 0.04)")
@@ -808,6 +839,8 @@ def main():
             camera_height_m=cam_h,
             marker_size_m=m_size,
             camera_view=getattr(args, "camera_view", "side"),
+            camera_id=getattr(args, "camera_id", 0),
+            marker_id=getattr(args, "marker_id", 0),
             marker_offset_m=getattr(args, "marker_offset", 0.03)
         )
     elif mode == "visualize":
