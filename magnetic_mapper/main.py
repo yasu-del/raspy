@@ -67,6 +67,7 @@ except (ImportError, RuntimeError):
 DEFAULT_SAMPLES_PER_CELL = 7     # 外れ値除去(トリム平均)を行うため7サンプル推奨
 DEFAULT_SAMPLE_INTERVAL = 0.05   # 50ms (20Hz更新周期に同期)
 DEFAULT_STEP_INTERVAL = 0.2      # 200ms
+CAMERA_SAMPLES_PER_POINT = 5     # 最大・最小を除いた3回分を平均
 DEFAULT_GRID_COLS = 10
 DEFAULT_GRID_ROWS = 10
 DEFAULT_CSV_PATH = os.path.join(DATA_DIR, "recorded_data.csv")
@@ -332,9 +333,9 @@ def run_monitor(sensor=None, use_mock=False):
 # ==============================================================================
 def run_record(output=DEFAULT_CSV_PATH,
                tracking_mode="tracker",
-               samples_per_cell=DEFAULT_SAMPLES_PER_CELL,
+               samples_per_cell=None,
                sample_interval=DEFAULT_SAMPLE_INTERVAL,
-               step_interval=DEFAULT_STEP_INTERVAL,
+               step_interval=None,
                grid_cols=DEFAULT_GRID_COLS,
                grid_rows=DEFAULT_GRID_ROWS,
                use_mock=False,
@@ -342,6 +343,10 @@ def run_record(output=DEFAULT_CSV_PATH,
                camera_height_m=0.5,
                marker_size_m=0.04):
     """磁束密度と位置情報を高精度サンプリングしてCSVに記録"""
+    if samples_per_cell is None:
+        samples_per_cell = CAMERA_SAMPLES_PER_POINT if tracking_mode == "camera" else DEFAULT_SAMPLES_PER_CELL
+    if step_interval is None:
+        step_interval = 0.0 if tracking_mode == "camera" else DEFAULT_STEP_INTERVAL
     print("\n" + "=" * 60)
     print("   磁気マッピング・高精度データ記録モード (Record)")
     print("=" * 60)
@@ -399,8 +404,13 @@ def run_record(output=DEFAULT_CSV_PATH,
 
     print(f"  ・保存先ファイル   : {recorder.filename}")
     print(f"  ・トラッキング方式 : {tracking_mode}")
-    print(f"  ・1点サンプリング数 : {samples_per_cell} 回 (トリム平均フィルタ適用)")
-    print(f"  ・サンプリング間隔 : {sample_interval*1000:.0f} ms (ODR同期)")
+    averaging = "トリム平均" if samples_per_cell >= 4 else "単純平均"
+    print(f"  ・1点サンプリング数 : {samples_per_cell} 回 ({averaging})")
+    print(f"  ・読み取り後の待機 : {sample_interval*1000:.0f} ms")
+    if tracking_mode == "camera":
+        period = samples_per_cell * sample_interval + step_interval
+        if period > 0:
+            print(f"  ・記録頻度の目安   : 最大 {1 / period:.2f} Hz (処理・再試行時間を除く)")
     print(f"  ・センサー動作モード: {'モック' if use_mock else 'BNO055実機 (NDOF_FMC_OFF: 強磁場保護)'}")
     if any(GLOBAL_TARE_OFFSET):
         print(f"  ・環境磁界相殺(Tare): 有効 (X:{GLOBAL_TARE_OFFSET[0]:.1f}, Y:{GLOBAL_TARE_OFFSET[1]:.1f}, Z:{GLOBAL_TARE_OFFSET[2]:.1f})")
@@ -454,8 +464,6 @@ def run_record(output=DEFAULT_CSV_PATH,
         else:
             # 連続自動取得ループ (tracker または grid)
             while True:
-                now = time.time()
-
                 if tracking_mode == "tracker":
                     if bg_tracker:
                         pos = bg_tracker.get_position()
@@ -509,7 +517,8 @@ def run_record(output=DEFAULT_CSV_PATH,
                             print("\n\n全グリッドマスの走査が完了しました！")
                             break
 
-                time.sleep(step_interval)
+                if step_interval > 0:
+                    time.sleep(step_interval)
 
     except KeyboardInterrupt:
         pass
@@ -713,8 +722,8 @@ def main():
     p_record = subparsers.add_parser("record", help="磁気データ測定・記録")
     p_record.add_argument("-o", "--output", default=DEFAULT_CSV_PATH, help=f"出力CSVファイルパス (デフォルト: {DEFAULT_CSV_PATH})")
     p_record.add_argument("-t", "--tracking", choices=["tracker", "grid", "manual", "camera"], default="manual", help="位置トラッキング方式 (推奨: manual, grid, camera)")
-    p_record.add_argument("-s", "--samples", type=int, default=DEFAULT_SAMPLES_PER_CELL, help=f"1測定点あたりのサンプル数 (デフォルト: {DEFAULT_SAMPLES_PER_CELL})")
-    p_record.add_argument("-i", "--interval", type=float, default=DEFAULT_STEP_INTERVAL, help="測定ループ周期 [秒]")
+    p_record.add_argument("-s", "--samples", type=int, help=f"1点の読み取り回数 (カメラ: {CAMERA_SAMPLES_PER_POINT}、その他: {DEFAULT_SAMPLES_PER_CELL})")
+    p_record.add_argument("-i", "--interval", type=float, help=f"測定点間の追加待機 [秒] (カメラ: 0、その他: {DEFAULT_STEP_INTERVAL})")
     p_record.add_argument("--sample-interval", type=float, default=DEFAULT_SAMPLE_INTERVAL, help=f"センサー読み取り間隔 [秒] (デフォルト: {DEFAULT_SAMPLE_INTERVAL})")
     p_record.add_argument("--cols", type=int, default=DEFAULT_GRID_COLS, help="グリッド走査時の横マス数")
     p_record.add_argument("--rows", type=int, default=DEFAULT_GRID_ROWS, help="グリッド走査時の縦マス数")
@@ -747,8 +756,8 @@ def main():
     if mode == "record":
         output = getattr(args, "output", DEFAULT_CSV_PATH)
         tracking = getattr(args, "tracking", "manual")
-        samples = getattr(args, "samples", DEFAULT_SAMPLES_PER_CELL)
-        interval = getattr(args, "interval", DEFAULT_STEP_INTERVAL)
+        samples = getattr(args, "samples", None)
+        interval = getattr(args, "interval", None)
         s_interval = getattr(args, "sample_interval", DEFAULT_SAMPLE_INTERVAL)
         cols = getattr(args, "cols", DEFAULT_GRID_COLS)
         rows = getattr(args, "rows", DEFAULT_GRID_ROWS)

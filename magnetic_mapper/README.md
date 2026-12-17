@@ -86,6 +86,14 @@ python main.py tare
   python main.py record -t manual --tare -s 7 -o data/experiment_01.csv
   ```
 
+カメラ追跡では、既定で1点につき5回読み取り、各軸の最大・最小を除いた3回分を平均します。読み取りごとに50 ms待ち、測定点間の追加待機はありません。処理時間や再試行を除いた記録頻度の上限は約4 Hzです。
+
+```bash
+python main.py record -t camera
+# 従来の設定（7回読み取り、追加待機0.2秒）
+python main.py record -t camera -s 7 -i 0.2
+```
+
 ### 4. リアルタイム・センサーモニター (Monitor)
 現在の磁束密度・加速度・クォータニオン・推定位置をリアルタイムにターミナル表示します。
 ```bash
