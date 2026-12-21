@@ -3,12 +3,13 @@
 """
 Magnetic Field Mapper - Raspberry Pi メイン制御プログラム (main_3.py)
 
-統合モジュール:
-  - tracker2_3.py   : PDR（歩行者デッドレコニング）＋スムージング位置推定 [メイン]
-  - sensor_2.py     : BNO055 磁気・IMUセンサー制御 (sensor.py も自動フォールバック対応)
-  - recorder_2.py   : CSV記録・外れ値除去・ドリフト補正 (recorder.py も自動フォールバック対応)
-  - tracker_2.py    : 台形積分・慣性航法 (存在する場合に integral モードとして利用可能)
-  - camera_tracker.py: USBカメラ＋ArUcoマーカー追跡 (存在する場合に camera モードとして利用可能)
+統合モジュール (src/ 内):
+  - tracker2.py       : PDR（歩行者デッドレコニング）＋スムージング位置推定 [メイン]
+  - tracker.py        : 台形積分・慣性航法 (integral モード)
+  - camera_tracker.py : USBカメラ＋ArUcoマーカー追跡 (camera モード)
+  - sensor.py         : BNO055 磁気・IMUセンサー制御
+  - recorder.py       : CSV記録・外れ値除去・ドリフト補正
+  - visualizer.py     : 磁力線・マップ可視化
 """
 
 import sys
@@ -19,62 +20,55 @@ import argparse
 import random
 from datetime import datetime
 
-# モジュール検索パスに src ディレクトリとカレントディレクトリを追加
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SRC_DIR = os.path.join(BASE_DIR, "src")
-DATA_DIR = os.path.join(BASE_DIR, "data")
-for p in (SRC_DIR, BASE_DIR):
+# スクリプト自身の場所から src/ と data/ のパスを自動解決
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if os.path.basename(SCRIPT_DIR) == "src":
+    PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
+    SRC_DIR = SCRIPT_DIR
+else:
+    PROJECT_ROOT = SCRIPT_DIR
+    SRC_DIR = os.path.join(PROJECT_ROOT, "src")
+
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
+
+for p in (SRC_DIR, PROJECT_ROOT):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-# 1. PDR歩行トラッカー (tracker2_3.py) のインポート
-from tracker2_3 import (
+# 1. PDR歩行トラッカー (tracker2.py)
+from tracker2 import (
     PositionTracker as PdrPositionTracker,
     BackgroundPositionTracker as PdrBackgroundTracker,
 )
 
-# 2. データ記録モジュール (recorder_2.py 優先、なければ recorder.py)
-try:
-    from recorder_2 import DataRecorder
-except ImportError:
-    from recorder import DataRecorder
+# 2. データ記録モジュール (recorder.py)
+from recorder import DataRecorder
 
-# 3. センサーモジュール (sensor_2.py 優先、なければ sensor.py)
+# 3. センサーモジュール (sensor.py)
 try:
-    from sensor_2 import BNO055Sensor
+    from sensor import BNO055Sensor
     SENSOR_AVAILABLE = True
 except (ImportError, RuntimeError):
-    try:
-        from sensor import BNO055Sensor
-        SENSOR_AVAILABLE = True
-    except (ImportError, RuntimeError):
-        SENSOR_AVAILABLE = False
+    SENSOR_AVAILABLE = False
 
-# 4. 従来の台形積分トラッカー (tracker_2.py / tracker.py があれば利用可能にする)
+# 4. 台形積分トラッカー (tracker.py)
 try:
-    from tracker_2 import (
+    from tracker import (
         PositionTracker as IntegralPositionTracker,
         BackgroundPositionTracker as IntegralBackgroundTracker,
     )
     INTEGRAL_AVAILABLE = True
 except ImportError:
-    try:
-        from tracker import (
-            PositionTracker as IntegralPositionTracker,
-            BackgroundPositionTracker as IntegralBackgroundTracker,
-        )
-        INTEGRAL_AVAILABLE = True
-    except ImportError:
-        INTEGRAL_AVAILABLE = False
+    INTEGRAL_AVAILABLE = False
 
-# 5. カメラトラッカー (camera_tracker.py があれば利用可能にする)
+# 5. カメラトラッカー (camera_tracker.py)
 try:
     from camera_tracker import CameraPositionTracker, BackgroundCameraTracker
     CAMERA_AVAILABLE = True
 except Exception:
     CAMERA_AVAILABLE = False
 
-# 6. 可視化モジュール
+# 6. 可視化モジュール (visualizer.py)
 try:
     from visualizer import UnifiedMagneticVisualizer
     VISUALIZER_AVAILABLE = True
@@ -187,7 +181,7 @@ def initialize_sensor(mode="NDOF_FMC_OFF"):
         return None
     try:
         sensor = BNO055Sensor(mode=mode)
-        if os.path.exists(CALIBRATION_PROFILE_PATH):
+        if os.path.exists(CALIBRATION_PROFILE_PATH) and hasattr(sensor, "load_calibration_profile"):
             if sensor.load_calibration_profile(CALIBRATION_PROFILE_PATH):
                 print(f"[情報] キャリブレーション設定をロードしました: {CALIBRATION_PROFILE_PATH}")
         return sensor
@@ -237,12 +231,14 @@ def run_calibration(sensor=None):
 
             if sys_stat >= 2 and gyro_stat == 3 and accel_stat >= 2 and mag_stat == 3:
                 print("\n\n[成功] キャリブレーションが十分な水準に達しました！")
-                save_ans = input("このキャリブレーション設定を保存しますか？ [Y/n]: ").strip().lower()
-                if save_ans in ("", "y", "yes"):
-                    if sensor.save_calibration_profile(CALIBRATION_PROFILE_PATH):
-                        print(f"-> 設定を保存しました: {CALIBRATION_PROFILE_PATH}")
-                    else:
-                        print("-> 保存に失敗しました。")
+                if hasattr(sensor, "save_calibration_profile"):
+                    save_ans = input("このキャリブレーション設定を保存しますか？ [Y/n]: ").strip().lower()
+                    if save_ans in ("", "y", "yes"):
+                        os.makedirs(DATA_DIR, exist_ok=True)
+                        if sensor.save_calibration_profile(CALIBRATION_PROFILE_PATH):
+                            print(f"-> 設定を保存しました: {CALIBRATION_PROFILE_PATH}")
+                        else:
+                            print("-> 保存に失敗しました。")
                 break
 
             time.sleep(0.1)
@@ -420,7 +416,7 @@ def run_record(output=DEFAULT_CSV_PATH,
         calib = sensor.get_calibration_status()
         if calib[3] < 2:
             print(f"[注意] 磁気センサーのキャリブレーション状態が低いです (Mag: {calib[3]}/3)。")
-            print("       測定精度を高めるため、事前に 'python3 main_3.py calibrate' で")
+            print("       測定精度を高めるため、事前に 'python3 src/main_3.py calibrate' で")
             print("       センサーを8の字に動かして校正することを強く推奨します。\n")
 
     # トラッカーの初期化
@@ -434,18 +430,18 @@ def run_record(output=DEFAULT_CSV_PATH,
                 step_threshold=step_threshold
             )
             bg_tracker.start()
-            print(f"  ・トラッキングエンジン: PDR歩行推定 (tracker2_3.py / 50Hz / 歩幅:{step_length}m)")
+            print(f"  ・トラッキングエンジン: PDR歩行推定 (tracker2.py / 50Hz / 歩幅:{step_length}m)")
         else:
             print("  ・トラッキングエンジン: PDR歩行モックモード")
 
     elif tracking_mode == "integral":
         if not INTEGRAL_AVAILABLE:
-            print("[エラー] 台形積分モジュール (tracker_2.py / tracker.py) が見つかりません。")
+            print("[エラー] 台形積分モジュール (tracker.py) が見つかりません。")
             return
         if not use_mock and sensor is not None:
             bg_tracker = IntegralBackgroundTracker(sensor, sample_rate_hz=50)
             bg_tracker.start()
-            print("  ・トラッキングエンジン: 台形積分・慣性航法 (50Hzバックグラウンド)")
+            print("  ・トラッキングエンジン: 台形積分・慣性航法 (tracker.py / 50Hzバックグラウンド)")
         else:
             print("  ・トラッキングエンジン: 台形積分モックモード")
 
@@ -462,7 +458,7 @@ def run_record(output=DEFAULT_CSV_PATH,
                 sample_rate_hz=30
             )
             bg_tracker.start()
-            print(f"  ・トラッキングエンジン: USBカメラ＋ArUcoマーカー追跡 (30Hz / ID={marker_id})")
+            print(f"  ・トラッキングエンジン: USBカメラ＋ArUcoマーカー追跡 (camera_tracker.py / 30Hz / ID={marker_id})")
             ans = input("  -> 現在のマーカー位置を原点 (0, 0) にセットしますか？ [Y/n]: ").strip().lower()
             if ans in ("", "y", "yes"):
                 time.sleep(0.2)
@@ -471,6 +467,7 @@ def run_record(output=DEFAULT_CSV_PATH,
             print(f"[エラー] USBカメラの起動に失敗しました: {e}")
             return
 
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
     recorder = DataRecorder(filename=output)
 
     print(f"  ・保存先ファイル   : {recorder.filename}")
@@ -702,11 +699,11 @@ def run_interactive_menu():
 
         if choice == "1":
             print("\nトラッキング方式を選択してください:")
-            print("  a. PDR歩行トラッキング (tracker2_3.py: 歩いて測る用・ドリフトなし)")
+            print("  a. PDR歩行トラッキング (tracker2.py: 歩いて測る用・ドリフトなし)")
             if INTEGRAL_AVAILABLE:
-                print("  b. 台形積分トラッキング (慣性航法: 台車や連続移動用)")
+                print("  b. 台形積分トラッキング (tracker.py: 台車や連続移動用)")
             if CAMERA_AVAILABLE:
-                print("  c. カメラ＋ArUcoトラッキング (USBカメラで座標取得)")
+                print("  c. カメラ＋ArUcoトラッキング (camera_tracker.py: USBカメラで座標取得)")
             print("  g. グリッド走査 (Grid Walk: 治具やマス目に最適・位置誤差小)")
             print("  m. マニュアル測定 (Enterキーで1点ずつ: 最も位置誤差小・推奨)")
             t_choice = input("選択 [a/b/c/g/m] (デフォルト: a): ").strip().lower()
@@ -732,11 +729,11 @@ def run_interactive_menu():
 
         elif choice == "5":
             print("\n使用するトラッカーを選択してください:")
-            print("  1. PDR歩行 (tracker2_3)")
+            print("  1. PDR歩行 (tracker2.py)")
             if INTEGRAL_AVAILABLE:
-                print("  2. 台形積分 (tracker_2)")
+                print("  2. 台形積分 (tracker.py)")
             if CAMERA_AVAILABLE:
-                print("  3. カメラ＋ArUco (camera_tracker)")
+                print("  3. カメラ＋ArUco (camera_tracker.py)")
             m_choice = input("選択 [1/2/3] (デフォルト: 1): ").strip()
             m_map = {"1": "pdr", "2": "integral", "3": "camera"}
             run_monitor(tracking_mode=m_map.get(m_choice, "pdr"))
@@ -756,12 +753,13 @@ def main():
         description="Raspberry Pi 磁力線マッピングシステム (Magnetic Field Mapper)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""使用例:
-  python3 main_3.py                            # 対話メニュー起動
-  python3 main_3.py record -t pdr              # PDR歩行トラッキング (tracker2_3.py) で記録
-  python3 main_3.py record -t pdr --step-length 0.55  # 歩幅55cm指定で記録
-  python3 main_3.py record -t camera           # USBカメラ＋ArUcoトラッキングで記録
-  python3 main_3.py record -t manual           # マニュアル測定
-  python3 main_3.py monitor -t pdr             # リアルタイムセンサー＆歩数モニター
+  python3 src/main_3.py                            # 対話メニュー起動
+  python3 src/main_3.py record -t pdr              # PDR歩行トラッキング (tracker2.py) で記録
+  python3 src/main_3.py record -t pdr --step-length 0.55  # 歩幅55cm指定で記録
+  python3 src/main_3.py record -t integral         # 台形積分 (tracker.py) で記録
+  python3 src/main_3.py record -t camera           # USBカメラ＋ArUco (camera_tracker.py) で記録
+  python3 src/main_3.py record -t manual           # マニュアル測定
+  python3 src/main_3.py monitor -t pdr             # リアルタイムセンサー＆歩数モニター
         """
     )
 
@@ -780,7 +778,7 @@ def main():
         "-t", "--tracking",
         choices=["pdr", "tracker", "integral", "camera", "grid", "manual"],
         default="pdr",
-        help="位置トラッキング方式 (デフォルト: pdr [tracker2_3.py])"
+        help="位置トラッキング方式 (デフォルト: pdr [tracker2.py])"
     )
     p_record.add_argument("-s", "--samples", type=int, default=DEFAULT_SAMPLES_PER_CELL, help=f"1測定点あたりのサンプル数 (デフォルト: {DEFAULT_SAMPLES_PER_CELL})")
     p_record.add_argument("-i", "--interval", type=float, default=DEFAULT_STEP_INTERVAL, help="測定ループ周期 [秒]")
