@@ -12,6 +12,32 @@ import numpy as np
 
 
 class SideCameraTest(unittest.TestCase):
+    def test_depth_calibration_preserves_xz(self):
+        with patch.object(ct, '_CV2_AVAILABLE', True):
+            camera = ct.BackgroundCameraTracker()
+        scale = camera.calibrate_depth(.11, .20, 0, .06, .10)
+        self.assertAlmostEqual(scale, 1.5)
+        for raw, expected in [(0, 10), (.03, 55), (.06, 100)]:
+            camera._tracker._detected = True
+            camera._tracker._last_time = ct.time.time()
+            camera._tracker.pos_x = .012
+            camera._tracker.pos_y = .030
+            camera._tracker.pos_z = -raw
+            pos, _, _ = main.sample_camera_point(camera, None, 'side', 1, 0)
+            self.assertEqual(pos, (12, expected, -30))
+        with self.assertRaises(ValueError):
+            camera.calibrate_depth(.11, .20, .06, .06, .10)
+
+    def test_depth_samples_use_distinct_frames_and_median(self):
+        with patch.object(ct, '_CV2_AVAILABLE', True):
+            camera = ct.BackgroundCameraTracker()
+        def frames(_):
+            camera._tracker._last_time, camera._tracker.pos_z = next(sequence)
+        sequence = iter([(2, -.01), (2, -.50), (3, -.90), (4, -.02)])
+        camera._tracker._detected = True
+        with patch.object(ct.time, 'time', return_value=1), patch.object(ct.time, 'sleep', side_effect=frames):
+            self.assertAlmostEqual(camera.measure_depth(samples=3), .02)
+
     def test_side_field_axes(self):
         self.assertEqual(main.side_field((-100, 0, 0)), (0, 0, 100))
         self.assertEqual(main.side_field((0, 100, 0)), (100, 0, 0))

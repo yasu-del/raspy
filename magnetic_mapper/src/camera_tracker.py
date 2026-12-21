@@ -44,6 +44,10 @@ camera_tracker.py - USBカメラ＋ArUcoマーカーによる位置推定モジ�
 import time
 import threading
 import numpy as np
+if __package__:
+    from .camera_calibration import apply_profile
+else:
+    from camera_calibration import apply_profile
 
 try:
     import cv2
@@ -272,6 +276,10 @@ class CameraPositionTracker:
         # マーカー中心のピクセル座標と1辺の平均ピクセル長さを計算
         center_px = np.mean(marker_corners, axis=0)  # (cx, cy)
         avg_side_px = self._calc_marker_side_px(marker_corners)
+        if avg_side_px <= 0:
+            self.status = "マーカー辺長が不正です"
+            return self.get_position()
+        self.inverse_px = 1.0 / avg_side_px
 
         # pixels_per_meter が未設定の場合、マーカーサイズから自動推定
         if self._pixels_per_meter is None:
@@ -630,6 +638,9 @@ class BackgroundCameraTracker:
         self._running = False
         self._thread = None
         self._lock = threading.Lock()
+        self._depth_scale = 1.0
+        self._depth_offset = 0.0
+        self.profile = {}
 
     def start(self):
         """カメラを起動し、バックグラウンド追跡を開始する。"""
@@ -681,6 +692,39 @@ class BackgroundCameraTracker:
         with self._lock:
             return self._tracker.is_detected()
 
+    def measure_point(self, samples=15, timeout=10, *, depth_only=False):
+        """静止中の異なるフレームからX、Z、辺長の逆数の中央値を取得する。"""
+        values = []
+        last = time.time()
+        deadline = time.monotonic() + timeout
+        while len(values) < samples:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"カメラ校正の検出不足 ({len(values)}/{samples})。{self.tracking_status()}")
+            with self._lock:
+                stamp = self._tracker._last_time
+                if self._tracker.is_detected() and stamp is not None and stamp > last:
+                    x, down, toward = self._tracker.get_position()
+                    values.append(-toward if depth_only else (x, -down, self._tracker.inverse_px))
+                    last = stamp
+            if len(values) < samples:
+                time.sleep(0.01)
+        return np.median(values, axis=0).tolist()
+
+    def measure_depth(self, samples=15, timeout=10):
+        return self.measure_point(samples, timeout, depth_only=True)
+
+    def calibrate_depth(self, near, far, raw_near, raw_far, origin):
+        """2点間で奥行きのみを線形補正する。引数の単位はm。"""
+        if not np.isfinite([near, far, raw_near, raw_far, origin]).all() or not 0 < near < far:
+            raise ValueError("校正距離は正の値で、近点、遠点の順に指定してください。")
+        if raw_far - raw_near < 0.001:
+            raise ValueError("奥行きの差が小さいか逆転しています。マーカーの距離と傾きを確認してください。")
+        scale = (far - near) / (raw_far - raw_near)
+        with self._lock:
+            self._depth_scale = scale
+            self._depth_offset = near - origin - scale * raw_near
+        return scale
+
     def detected_position(self, max_age=0.25):
         """検出状態と位置を同じフレームから取得し、古い座標を除外する。"""
         with self._lock:
@@ -690,7 +734,12 @@ class BackgroundCameraTracker:
             if time.time() - stamp > max_age:
                 self._tracker.status = "カメラ画像の処理が遅れています"
                 return None
-            return self._tracker.get_position()
+            x, y, toward = self._tracker.get_position()
+            depth = self._depth_offset - toward * self._depth_scale
+            if self.profile:
+                x, depth, up = apply_profile(self.profile, x, depth, -y, self._tracker.inverse_px)
+                return x, -up, -depth
+            return x, y, -depth
 
     def tracking_status(self):
         with self._lock:
