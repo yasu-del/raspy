@@ -8,10 +8,160 @@ import os
 import csv
 from itertools import product
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
 
-def estimate_field_lines(data):
-    """近傍の実測ベクトルを逆距離加重で補間し、両方向に磁力線をたどる。"""
+try:
+    from scipy.interpolate import RBFInterpolator as _RBFInterpolator
+except ImportError:
+    _RBFInterpolator = None
+
+
+def _solve_linear_system(matrix, rhs):
+    """ガウス消去法（部分ピボット選択）で matrix * X = rhs を解く。"""
+    n = len(matrix)
+    m = len(rhs[0])
+    a = [row[:] for row in matrix]
+    b = [row[:] for row in rhs]
+
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
+        if abs(a[pivot][col]) < 1e-12:
+            return None
+        if pivot != col:
+            a[col], a[pivot] = a[pivot], a[col]
+            b[col], b[pivot] = b[pivot], b[col]
+
+        diag = a[col][col]
+        for j in range(col, n):
+            a[col][j] /= diag
+        for k in range(m):
+            b[col][k] /= diag
+
+        for r in range(n):
+            if r == col:
+                continue
+            factor = a[r][col]
+            if not factor:
+                continue
+            for j in range(col, n):
+                a[r][j] -= factor * a[col][j]
+            for k in range(m):
+                b[r][k] -= factor * b[col][k]
+    return b
+
+
+def _build_rbf_field(samples, epsilon, smoothing=0.05, max_centers=120):
+    """実測サンプルから3D磁場ベクトル (bx, by, bz) を返すRBF補間関数を構築する。
+
+    逆マルチクアドラティック基底 phi(r) = 1 / sqrt(1 + (r / epsilon)^2) に
+    正則化（smoothing）を加えてノイズによる波打ちを抑える。
+    scipy -> numpy -> 純Python の順で利用可能な計算バックエンドを選ぶ。
+    """
+    if len(samples) < 3 or epsilon <= 0:
+        return None
+
+    # 計算量が重くなりすぎないよう代表点を均等に間引く
+    if len(samples) > max_centers:
+        step = len(samples) / max_centers
+        centers = [samples[int(i * step)] for i in range(max_centers)]
+    else:
+        centers = list(samples)
+
+    inv_eps = 1.0 / epsilon
+
+    if _RBFInterpolator is not None and _np is not None:
+        try:
+            pts = _np.array([s[:3] for s in centers], dtype=float)
+            vals = _np.array([s[3:6] for s in centers], dtype=float)
+            rbf = _RBFInterpolator(
+                pts, vals,
+                kernel="inverse_multiquadric",
+                epsilon=inv_eps,
+                smoothing=smoothing,
+            )
+
+            def eval_scipy(p):
+                v = rbf(_np.array([p], dtype=float))[0]
+                return (float(v[0]), float(v[1]), float(v[2]))
+
+            return eval_scipy
+        except Exception:
+            pass
+
+    if _np is not None:
+        try:
+            pts = _np.array([s[:3] for s in centers], dtype=float)
+            vals = _np.array([s[3:6] for s in centers], dtype=float)
+            diff = pts[:, None, :] - pts[None, :, :]
+            dist_sq = _np.sum(diff * diff, axis=2)
+            phi = 1.0 / _np.sqrt(1.0 + dist_sq * (inv_eps * inv_eps))
+            phi[_np.diag_indices(len(centers))] += smoothing
+            weights = _np.linalg.solve(phi, vals)
+
+            def eval_numpy(p):
+                d = pts - _np.array(p, dtype=float)
+                r_sq = _np.sum(d * d, axis=1)
+                k = 1.0 / _np.sqrt(1.0 + r_sq * (inv_eps * inv_eps))
+                v = k @ weights
+                return (float(v[0]), float(v[1]), float(v[2]))
+
+            return eval_numpy
+        except Exception:
+            pass
+
+    # 純Pythonフォールバック（scipy/numpy未導入環境向け）
+    n = len(centers)
+    inv_eps_sq = inv_eps * inv_eps
+    mat = [[0.0] * n for _ in range(n)]
+    rhs = [[s[3], s[4], s[5]] for s in centers]
+    for i in range(n):
+        pi = centers[i][:3]
+        mat[i][i] = 1.0 + smoothing
+        for j in range(i + 1, n):
+            pj = centers[j][:3]
+            dx = pi[0] - pj[0]
+            dy = pi[1] - pj[1]
+            dz = pi[2] - pj[2]
+            val = 1.0 / math.sqrt(1.0 + (dx*dx + dy*dy + dz*dz) * inv_eps_sq)
+            mat[i][j] = val
+            mat[j][i] = val
+
+    weights = _solve_linear_system(mat, rhs)
+    if weights is None:
+        return None
+    pts_list = [s[:3] for s in centers]
+
+    def eval_pure(p):
+        px, py, pz = p
+        bx = by = bz = 0.0
+        for (cx, cy, cz), (wx, wy, wz) in zip(pts_list, weights):
+            dx = px - cx
+            dy = py - cy
+            dz = pz - cz
+            k = 1.0 / math.sqrt(1.0 + (dx*dx + dy*dy + dz*dz) * inv_eps_sq)
+            bx += k * wx
+            by += k * wy
+            bz += k * wz
+        return (bx, by, bz)
+
+    return eval_pure
+
+
+def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
+    """実測ベクトルをRBF補間（または逆距離加重）で滑らかに補間し、両方向に磁力線をたどる。
+
+    Args:
+        data: {'x', 'y', 'z', 'bx', 'by', 'bz'} を持つ辞書のリスト。
+        use_rbf: True のとき平滑化付きRBF補間と中点法(RK2)で滑らかな磁力線を推定する。
+        smoothing: RBF補間の正則化パラメータ（大きいほど測定ノイズを強く平滑化）。
+        extrapolate: True のとき測定点の隙間や少し外側の未測定領域まで延長して復元する。
+    """
     axes = ('x', 'y', 'z')
+    if not data:
+        return []
     bounds = [(min(d[k] for d in data), max(d[k] for d in data)) for k in axes]
     span = max(hi - lo for lo, hi in bounds)
     if not span:
@@ -31,27 +181,75 @@ def estimate_field_lines(data):
         for i, j, k in product((-1, 0, 1), repeat=3):
             neighbors.setdefault((key[0]+i, key[1]+j, key[2]+k), []).append(s)
 
+    rbf_eval = _build_rbf_field(samples, epsilon=2.5 * cell, smoothing=smoothing) if use_rbf else None
+
+    if extrapolate:
+        margin = 0.25 * span
+        trace_bounds = [(lo - margin, hi + margin) for lo, hi in bounds]
+    else:
+        trace_bounds = bounds
+
+    max_sample_norm = max((math.hypot(s[3], s[4], s[5]) for s in samples), default=0.0)
+    min_field_norm = max_sample_norm * 0.02
+
+    def sample_field(p):
+        if not extrapolate:
+            key = tuple(math.floor(v / reach) for v in p)
+            count = 0
+            for s in neighbors.get(key, ()):
+                if math.dist(p, s[:3]) < reach:
+                    count += 1
+                    if count >= 3:
+                        break
+            if count < 3:
+                return None
+
+        if rbf_eval is not None:
+            bx, by, bz = rbf_eval(p)
+            norm = math.hypot(bx, by, bz)
+            if norm < min_field_norm or not norm:
+                return None
+            return (bx, by, bz, norm)
+
+        # フォールバック: 逆距離加重
+        key = tuple(math.floor(v / reach) for v in p)
+        bx = by = bz = 0.0
+        count = 0
+        for s in neighbors.get(key, ()):
+            dist = math.dist(p, s[:3])
+            if dist >= reach:
+                continue
+            weight = (1 - dist / reach)**2 / max(dist, cell / 4)**2
+            bx += weight * s[3]
+            by += weight * s[4]
+            bz += weight * s[5]
+            count += 1
+        norm = math.hypot(bx, by, bz)
+        if count < 3 or not norm:
+            return None
+        return (bx, by, bz, norm)
+
+    step_size = cell / 2
+
     def trace(seed, sign):
         path = []
         p = seed
         for _ in range(120):
-            key = tuple(math.floor(v / reach) for v in p)
-            bx = by = bz = 0.0
-            count = 0
-            for s in neighbors.get(key, ()):
-                dist = math.dist(p, s[:3])
-                if dist >= reach:
-                    continue
-                weight = (1 - dist / reach)**2 / max(dist, cell / 4)**2
-                bx += weight*s[3]
-                by += weight*s[4]
-                bz += weight*s[5]
-                count += 1
-            norm = math.hypot(bx, by, bz)
-            if count < 3 or not norm:
+            f1 = sample_field(p)
+            if f1 is None:
                 break
-            q = tuple(v + sign * cell * b / (2 * norm) for v, b in zip(p, (bx, by, bz)))
-            if any(v < lo or v > hi for v, (lo, hi) in zip(q, bounds)):
+            bx1, by1, bz1, n1 = f1
+            # 中点法 (RK2) で曲率に沿った滑らかな磁力線を描く
+            mid = tuple(v + sign * (step_size * 0.5) * b / n1
+                        for v, b in zip(p, (bx1, by1, bz1)))
+            f2 = sample_field(mid)
+            if f2 is not None:
+                bx, by, bz, norm = f2
+            else:
+                bx, by, bz, norm = bx1, by1, bz1, n1
+
+            q = tuple(v + sign * step_size * b / norm for v, b in zip(p, (bx, by, bz)))
+            if any(v < lo or v > hi for v, (lo, hi) in zip(q, trace_bounds)):
                 break
             if len(path) > 3 and math.dist(q, path[-2]) < cell / 4:
                 break
@@ -248,6 +446,7 @@ class UnifiedMagneticVisualizer:
         self.text_show_2d_var = tk.BooleanVar(value=False)
         self.show_axes_3d_var = tk.BooleanVar(value=True)
         self.lines_var = tk.BooleanVar(value=False)
+        self.extrapolate_var = tk.BooleanVar(value=False)
         self.vector_scale_3d_var = tk.DoubleVar(value=34)
         self.min_ut_var = tk.DoubleVar(value=20.0)
         self.max_ut_var = tk.DoubleVar(value=100.0)
@@ -334,15 +533,18 @@ class UnifiedMagneticVisualizer:
         self.chk_axes3d = tk.Checkbutton(color_card, text="[3D] XYZガイド軸を表示", variable=self.show_axes_3d_var, command=self.redraw, bg=t["BG_CARD"])
         self.chk_axes3d.grid(row=4, column=0, columnspan=2, sticky="w")
 
-        ttk.Label(color_card, text="矢印の長さ（対数）", style="Card.TLabel").grid(row=5, column=0, sticky="w")
+        self.chk_extrap = tk.Checkbutton(color_card, text="[3D] 未測定域もRBF復元", variable=self.extrapolate_var, command=self.on_extrapolate_change, bg=t["BG_CARD"])
+        self.chk_extrap.grid(row=5, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(color_card, text="矢印の長さ（対数）", style="Card.TLabel").grid(row=6, column=0, sticky="w")
         self.slider_vecscale3d = ttk.Scale(color_card, from_=8, to=80, variable=self.vector_scale_3d_var, command=lambda _: self.redraw())
-        self.slider_vecscale3d.grid(row=5, column=1, sticky="ew", pady=(2, 6))
+        self.slider_vecscale3d.grid(row=6, column=1, sticky="ew", pady=(2, 6))
         ttk.Button(color_card, text="全体表示", command=self.fit_view).grid(row=0, column=1, sticky="e")
 
-        ttk.Label(color_card, text="最小 (uT):", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=2)
-        tk.Spinbox(color_card, from_=0, to=1000, width=5, textvariable=self.min_ut_var, command=self.redraw).grid(row=6, column=1, sticky="e", pady=2)
-        ttk.Label(color_card, text="最大 (uT):", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=2)
-        tk.Spinbox(color_card, from_=1, to=10000, width=5, textvariable=self.max_ut_var, command=self.redraw).grid(row=7, column=1, sticky="e", pady=2)
+        ttk.Label(color_card, text="最小 (uT):", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=2)
+        tk.Spinbox(color_card, from_=0, to=1000, width=5, textvariable=self.min_ut_var, command=self.redraw).grid(row=7, column=1, sticky="e", pady=2)
+        ttk.Label(color_card, text="最大 (uT):", style="Card.TLabel").grid(row=8, column=0, sticky="w", pady=2)
+        tk.Spinbox(color_card, from_=1, to=10000, width=5, textvariable=self.max_ut_var, command=self.redraw).grid(row=8, column=1, sticky="e", pady=2)
 
         self.stats_card = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
         self.stats_card.pack(fill="both", expand=True)
@@ -380,8 +582,13 @@ class UnifiedMagneticVisualizer:
         self.chk_txt2d.configure(state="normal" if is_2d else "disabled")
         self.chk_axes3d.configure(state="disabled" if is_2d else "normal")
         self.chk_lines.configure(state="disabled" if is_2d else "normal")
+        self.chk_extrap.configure(state="disabled" if is_2d else "normal")
         self.slider_vecscale3d.configure(state="disabled" if is_2d else "normal")
         self.update_selection_info()
+
+    def on_extrapolate_change(self):
+        self.field_lines = None
+        self.redraw()
 
     def toggle_legacy_side(self):
         # 2Dと3Dで測定点を共有。CSV本体は変更せず、OFFで逆回転する。
@@ -511,7 +718,11 @@ class UnifiedMagneticVisualizer:
 
         if self.lines_var.get():
             if self.field_lines is None:
-                self.field_lines = estimate_field_lines(self.measuring_data_3d)
+                self.field_lines = estimate_field_lines(
+                    self.measuring_data_3d,
+                    use_rbf=True,
+                    extrapolate=self.extrapolate_var.get(),
+                )
             if not self.field_lines:
                 self.canvas.create_text(12, 12, anchor="nw", fill=self.THEME["FG_MAIN"],
                                         text="磁力線を推定できません。測定点を増やしてください。")
