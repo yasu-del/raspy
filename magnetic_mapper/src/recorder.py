@@ -42,7 +42,8 @@ class DataRecorder:
                  spike_threshold=DEFAULT_SPIKE_THRESHOLD,
                  max_range_threshold=DEFAULT_MAX_RANGE_THRESHOLD,
                  relative_std_ratio=DEFAULT_RELATIVE_STD_RATIO,
-                 relative_range_ratio=DEFAULT_RELATIVE_RANGE_RATIO):
+                 relative_range_ratio=DEFAULT_RELATIVE_RANGE_RATIO,
+                 preserve_existing=True):
         """
         Args:
             filename               : 出力CSVファイルパス。省略時は data/recorded_data.csv。
@@ -61,6 +62,9 @@ class DataRecorder:
             max_range_threshold    : サンプル内 (max - min) の許容下限上限 [μT]（Noneで無効）。
             relative_std_ratio     : 強磁場での誤除外を防ぐ標準偏差の相対許容率（例: 0.05 で |B| の5%まで許容）。
             relative_range_ratio   : 強磁場での誤除外を防ぐレンジの相対許容率（例: 0.15 で |B| の15%まで許容）。
+            preserve_existing      : True(デフォルト)の場合、同名の既存CSVにデータがあれば連番付きファイル名
+                                     （例: recorded_data_1.csv, recorded_data_2.csv）へ退避して残し、
+                                     新しい測定データを新規CSVファイルとして作成する（上書き消去を防ぐ）。
         """
         if filename is None:
             # このファイル(recorder.py)の位置から3階層上(raspy/)のパスを取得
@@ -89,6 +93,8 @@ class DataRecorder:
         self.max_range_threshold = max_range_threshold
         self.relative_std_ratio = max(0.0, relative_std_ratio)
         self.relative_range_ratio = max(0.0, relative_range_ratio)
+        self.preserve_existing = preserve_existing
+        self.archived_previous_file = None
 
         # 直前データの保持（スパイク判定・EMA平滑化用）
         self.prev_mag = None       # (bx, by, bz)
@@ -101,12 +107,73 @@ class DataRecorder:
         self._dirty_rewrite = False
 
         # ディレクトリが存在しない場合は作成
-        os.makedirs(os.path.dirname(self.filename), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.filename)), exist_ok=True)
+
+        # 既存の記録データがある場合は連番付き(_1, _2...)で残し、今回分は新しく作成する
+        if self.preserve_existing:
+            self._preserve_existing_file()
 
         # 初期化時にファイルを新規作成し、ヘッダーを書き込む
         with open(self.filename, mode='w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             writer.writerow(self.CSV_HEADER)
+
+    @staticmethod
+    def _has_data_rows(filepath):
+        """CSVファイルにヘッダー以外のデータ行が1件以上含まれているか確認する。"""
+        try:
+            with open(filepath, mode='r', encoding='utf-8') as f:
+                reader = csv.reader(f)
+                next(reader, None)  # ヘッダー行をスキップ
+                for row in reader:
+                    if row and any(cell.strip() for cell in row):
+                        return True
+        except OSError:
+            return False
+        return False
+
+    @staticmethod
+    def _make_next_numbered_path(filepath):
+        """既存パスと同じディレクトリ内で次の連番（_1, _2, _3...）ファイルパスを生成する。"""
+        import re
+        dir_part = os.path.dirname(filepath)
+        scan_dir = dir_part if dir_part else "."
+        stem, ext = os.path.splitext(os.path.basename(filepath))
+        pattern = re.compile(rf"^{re.escape(stem)}_(\d+){re.escape(ext)}$")
+
+        max_num = 0
+        try:
+            for entry in os.listdir(scan_dir):
+                m = pattern.match(entry)
+                if m:
+                    num = int(m.group(1))
+                    if num > max_num:
+                        max_num = num
+        except OSError:
+            pass
+
+        seq = max_num + 1
+        candidate = os.path.join(dir_part, f"{stem}_{seq}{ext}") if dir_part else f"{stem}_{seq}{ext}"
+        while os.path.exists(candidate):
+            seq += 1
+            candidate = os.path.join(dir_part, f"{stem}_{seq}{ext}") if dir_part else f"{stem}_{seq}{ext}"
+        return candidate
+
+    def _preserve_existing_file(self):
+        """既存の出力先CSVにデータが入っている場合、連番付きファイル名(_1, _2...)へ退避して過去データを残す。"""
+        if not os.path.exists(self.filename) or not self._has_data_rows(self.filename):
+            return
+
+        archive_path = self._make_next_numbered_path(self.filename)
+        try:
+            os.replace(self.filename, archive_path)
+            self.archived_previous_file = archive_path
+            print(f"[情報] 過去の測定データを残しました: {archive_path}")
+        except OSError:
+            # 既存ファイルが別アプリで開かれてロック中などの場合は、新しい方を連番にして過去データを保護
+            new_path = self._make_next_numbered_path(self.filename)
+            self.filename = new_path
+            print(f"[情報] 過去データを保護するため新しいファイルを作成します: {self.filename}")
 
     def _snap_coord(self, val):
         """同一セル判定用に座標を解像度単位へ丸める。"""
