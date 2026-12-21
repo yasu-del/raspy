@@ -36,6 +36,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from recorder import DataRecorder
+from camera_calibration import fit_depth, fit_plane, load_profile, save_profile
 from tracker import PositionTracker, BackgroundPositionTracker
 
 # カメラトラッカーモジュールのインポート判定
@@ -181,7 +182,74 @@ def initialize_sensor(mode="NDOF_FMC_OFF"):
 # ==============================================================================
 # サブコマンド 1: キャリブレーション確認 & 保存 (calibrate)
 # ==============================================================================
-def run_calibration(sensor=None):
+def camera_settings(camera_id, marker_id, marker_size, marker_offset):
+    path = os.path.join(DATA_DIR, f"camera_side_{camera_id}_{marker_id}.json")
+    return path, dict(camera_id=camera_id, marker_id=marker_id, marker_size=marker_size,
+                      marker_offset=marker_offset, resolution=[640, 480])
+
+
+def run_camera_calibration(target, camera_id=0, marker_id=0, marker_size=0.04, marker_offset=0.03):
+    if not CAMERA_TRACKER_AVAILABLE:
+        print("[エラー] カメラ追跡モジュールを読み込めません。")
+        return
+    path, setup = camera_settings(camera_id, marker_id, marker_size, marker_offset)
+    camera = None
+
+    def distances(prompt, defaults):
+        text = input(f"{prompt} [mm] (Enterで{defaults}): ").strip()
+        values = [float(v) / 1000 for v in (text or defaults).split()]
+        if len(values) != len(defaults.split()) or not all(map(math.isfinite, values)):
+            raise ValueError("距離を空白区切りで入力してください。")
+        return values
+
+    def capture(prompt):
+        input(f"{prompt}。静止させてEnter: ")
+        time.sleep(0.3)
+        result = camera.measure_point()
+        print(f"  15フレーム取得完了（マーカーの一辺 {1/result[2]:.1f} px）")
+        return result
+
+    try:
+        profile = {} if target == "camera" else load_profile(path, setup)
+        profile["setup"] = setup
+        camera = BackgroundCameraTracker(camera_id=camera_id, marker_id=marker_id,
+                                         marker_size=marker_size, marker_offset_y=marker_offset)
+        camera.start()
+        print("横撮影専用。カメラを固定し、基板をカメラに正対させてください。")
+        if target in ("camera", "y"):
+            near, far, origin = distances("近点 遠点 Y=0にする距離", "110 200 100")
+            first = capture(f"マーカー面をカメラから {near*1000:g} mm に置く")
+            last = capture(f"マーカー面をカメラから {far*1000:g} mm に置く")
+            profile["depth"] = fit_depth(near, far, origin, first[2], last[2])
+            print(f"Y校正完了。Y=0 は {origin*1000:g} mm")
+        if target in ("camera", "xz"):
+            width, height = distances("原点から右への移動量 上への移動量", "50 50")
+            center = capture("センサー中心を X=0、Z=0 にしたい位置に置く")
+            right = capture(f"奥行きを保ち、原点から右へ {width*1000:g} mm 移動")
+            up = capture(f"原点に戻してから上へ {height*1000:g} mm 移動")
+            profile["plane"] = fit_plane(center, right, up, width, height)
+        save_profile(path, profile)
+        print(f"カメラ校正を保存しました。次の横撮影から自動適用します。{path}")
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"[校正中止] 保存済み設定は変更していません。{exc}")
+    finally:
+        if camera is not None:
+            camera.stop()
+
+
+def run_calibration(sensor=None, target=None, **settings):
+    if target is None and sensor is None:
+        print("1. BNO055   2. カメラ全軸（Y・XZ）   3. カメラYのみ   4. カメラXZのみ   0. 戻る")
+        choice = input("校正対象 [Enter=1]: ").strip() or "1"
+        target = {"1": "sensor", "2": "camera", "3": "y", "4": "xz"}.get(choice)
+        if target is None:
+            return
+    if target in ("camera", "y", "xz"):
+        return run_camera_calibration(target, **settings)
+    return run_sensor_calibration(sensor)
+
+
+def run_sensor_calibration(sensor=None):
     """BNO055のキャリブレーション状況をリアルタイム表示し、完了時にプロファイル保存"""
     print("\n" + "=" * 60)
     print("   BNO055 センサー・キャリブレーション確認モード")
@@ -381,12 +449,25 @@ def run_record(output=DEFAULT_CSV_PATH,
                grid_rows=DEFAULT_GRID_ROWS,
                use_mock=False,
                tare=False,
-               camera_height_m=0.5,
+               camera_height_m=None,
                marker_size_m=0.04,
                camera_view="side",
                marker_offset_m=0.03,
-               camera_id=0, marker_id=0):
+               camera_id=0, marker_id=0, depth_calibration=None, use_profile=True):
     """磁束密度と位置情報を高精度サンプリングしてCSVに記録"""
+    if depth_calibration is not None:
+        near, far = depth_calibration
+        if tracking_mode != "camera" or camera_view != "side":
+            print("[エラー] 奥行き校正はカメラの横撮影専用です。")
+            return
+        if not 0 < near < far or not math.isfinite(far):
+            print("[エラー] 校正距離を近点、遠点の順で指定してください。")
+            return
+    if camera_height_m is None:
+        camera_height_m = depth_calibration[0] if depth_calibration else 0.5
+    if tracking_mode == "camera" and not (math.isfinite(camera_height_m) and camera_height_m > 0):
+        print("[エラー] カメラの基準距離には正の数値を指定してください。")
+        return
     if samples_per_cell is None:
         samples_per_cell = CAMERA_SAMPLES_PER_POINT if tracking_mode == "camera" else DEFAULT_SAMPLES_PER_CELL
     if step_interval is None:
@@ -437,13 +518,36 @@ def run_record(output=DEFAULT_CSV_PATH,
                 marker_offset_y=marker_offset_m,
                 base_distance_m=camera_height_m,
             )
+            profile = {}
+            if camera_view == "side" and use_profile:
+                path, setup = camera_settings(camera_id, marker_id, marker_size_m, marker_offset_m)
+                profile = load_profile(path, setup)
+                if depth_calibration:
+                    profile.pop("depth", None)
+                bg_camera.profile = profile
+                if profile:
+                    axes = " ".join(name for key, name in (("depth", "Y"), ("plane", "XZ")) if key in profile)
+                    print(f"  ・保存済みカメラ校正を適用: {axes} ({path})")
             bg_camera.start()
-            print(f"  ・ArUco追跡: {camera_view} / 基準距離={camera_height_m:.3f}m")
+            if "depth" not in profile:
+                print(f"  ・ArUco追跡: {camera_view} / 基準距離={camera_height_m:.3f}m")
+            if depth_calibration:
+                raw = []
+                for distance in depth_calibration:
+                    input(f"マーカー面をカメラから {distance*100:.1f} cm に正対させ、静止したままEnter: ")
+                    time.sleep(0.3)
+                    raw.append(bg_camera.measure_depth())
+                    print("  取得完了")
+                scale = bg_camera.calibrate_depth(near, far, raw[0], raw[1], camera_height_m)
+                print(f"  ・Y校正完了: 倍率 {scale:.3f} / Y=0 は {camera_height_m*100:.1f} cm")
+                input("測定開始位置へ移動し、Enterで記録開始: ")
             if camera_view == "side":
                 print("  ・横撮影: X=右、Y=奥、Z=上。センサーの正軸は下・右・手前を想定")
             print("  ・マーカーの検出中のみ記録します。")
-        except Exception as e:
-            print(f"[エラー] USBカメラの起動に失敗しました: {e}")
+        except (Exception, KeyboardInterrupt) as e:
+            if bg_camera is not None:
+                bg_camera.stop()
+            print(f"[中止] カメラの起動または校正を中止しました。{e}")
             return
     else:
         simple_tracker = PositionTracker()
@@ -703,7 +807,7 @@ def run_interactive_menu():
         print("=" * 60)
         print("  1. 磁気測定・データ記録 (Record)")
         print("  2. 磁気マップ可視化 (Visualize)")
-        print("  3. センサーキャリブレーション確認・保存 (Calibrate)")
+        print("  3. BNO055・カメラの校正と保存 (Calibrate)")
         print("  4. 環境磁界 ゼロ点補正 (Tare: 地磁気・環境磁気相殺)")
         print("  5. リアルタイム・センサーモニター (Monitor)")
         print("  6. 終了 (Exit)")
@@ -722,12 +826,13 @@ def run_interactive_menu():
 
             if t_mode == "camera":
                 view = "top" if input("カメラ配置 [Enter=横 / t=真上]: ").strip().lower() == "t" else "side"
-                h_str = input("カメラから初期マーカー面までの距離 [m] (空欄で0.5): ").strip()
                 try:
-                    cam_h = float(h_str) if h_str else 0.5
-                except ValueError:
-                    print("[警告] 無効な数値のためデフォルト 0.5m を使用します。")
-                    cam_h = 0.5
+                    profile = load_profile(*camera_settings(0, 0, 0.04, 0.03)) if view == "side" else {}
+                    h_str = "" if "depth" in profile else input("カメラから初期マーカー面までの距離 [m] (空欄で0.5): ").strip()
+                    cam_h = float(h_str) if h_str else None
+                except (OSError, ValueError) as exc:
+                    print(f"[設定エラー] {exc}")
+                    continue
                 run_record(tracking_mode=t_mode, camera_height_m=cam_h, camera_view=view)
             else:
                 run_record(tracking_mode=t_mode)
@@ -787,7 +892,9 @@ def main():
     p_record.add_argument("--camera-view", choices=["side", "top"], default="side", help="横撮影 (既定) / 真上撮影")
     p_record.add_argument("--camera-id", type=int, default=0, help="カメラ番号 (既定 0)")
     p_record.add_argument("--marker-id", type=int, choices=range(50), metavar="ID", default=0, help="ArUco 4x4_50 のID (既定 0)")
-    p_record.add_argument("--camera-distance", "--camera-height", dest="camera_height", type=float, default=0.5, help="カメラから初期マーカー面までの距離 [m]")
+    p_record.add_argument("--camera-distance", "--camera-height", dest="camera_height", type=float, help="初期マーカー距離 [m] (既定0.5)、2点校正時はY=0の距離 (既定は近点)")
+    p_record.add_argument("--depth-calibration", type=float, nargs=2, metavar=("NEAR", "FAR"), help="横撮影の奥行きを近点と遠点 [m] で校正")
+    p_record.add_argument("--no-camera-profile", action="store_true", help="保存済みカメラ校正を無視")
     p_record.add_argument("--marker-offset", type=float, default=0.03, help="マーカー中心からセンサー中心まで画像下向きの距離 [m]")
     p_record.add_argument("--marker-size", type=float, default=0.04, help="カメラ追跡時: ArUcoマーカーの一辺サイズ [m] (デフォルト: 0.04)")
     p_record.add_argument("--tare", action="store_true", help="測定前に環境磁界のゼロ点補正を実行する")
@@ -800,7 +907,12 @@ def main():
     vis_files.add_argument("csv_path", nargs="?", help="CSVパスまたはdata内のファイル名")
 
     # calibrate サブコマンド
-    subparsers.add_parser("calibrate", help="BNO055 キャリブレーション支援・プロファイル保存")
+    cal = subparsers.add_parser("calibrate", help="BNO055・横撮影カメラの校正と保存")
+    cal.add_argument("target", nargs="?", choices=["sensor", "camera", "y", "xz"])
+    cal.add_argument("--camera-id", type=int, default=0)
+    cal.add_argument("--marker-id", type=int, choices=range(50), metavar="ID", default=0)
+    cal.add_argument("--marker-size", type=float, default=0.04)
+    cal.add_argument("--marker-offset", type=float, default=0.03)
 
     # tare サブコマンド
     subparsers.add_parser("tare", help="環境磁界のゼロ点相殺 (Tare) 実行")
@@ -837,6 +949,8 @@ def main():
             use_mock=mock,
             tare=tare_flag,
             camera_height_m=cam_h,
+            depth_calibration=getattr(args, "depth_calibration", None),
+            use_profile=not getattr(args, "no_camera_profile", False),
             marker_size_m=m_size,
             camera_view=getattr(args, "camera_view", "side"),
             camera_id=getattr(args, "camera_id", 0),
@@ -847,7 +961,9 @@ def main():
         file_path = getattr(args, "file", None) or getattr(args, "csv_path", None)
         run_visualize(file_path=file_path)
     elif mode == "calibrate":
-        run_calibration()
+        run_calibration(target=getattr(args, "target", None), camera_id=getattr(args, "camera_id", 0),
+                        marker_id=getattr(args, "marker_id", 0), marker_size=getattr(args, "marker_size", 0.04),
+                        marker_offset=getattr(args, "marker_offset", 0.03))
     elif mode == "tare":
         run_tare()
     elif mode == "monitor":
