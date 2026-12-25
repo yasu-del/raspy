@@ -19,6 +19,19 @@ except ImportError:
     _RBFInterpolator = None
 
 
+def _norm3(x, y, z):
+    """Python 3.7互換の3次元ベクトルのノルム計算。"""
+    return math.sqrt(x * x + y * y + z * z)
+
+
+def _dist3(p, q):
+    """Python 3.7互換の3次元2点間ユークリッド距離（math.dist代替）。"""
+    dx = p[0] - q[0]
+    dy = p[1] - q[1]
+    dz = p[2] - q[2]
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
 def _solve_linear_system(matrix, rhs):
     """ガウス消去法（部分ピボット選択）で matrix * X = rhs を解く。"""
     n = len(matrix)
@@ -60,7 +73,7 @@ def _build_rbf_field(samples, epsilon, smoothing=0.05, max_centers=120):
     正則化（smoothing）を加えてノイズによる波打ちを抑える。
     scipy -> numpy -> 純Python の順で利用可能な計算バックエンドを選ぶ。
     """
-    if len(samples) < 3 or epsilon <= 0:
+    if len(samples) < 2 or epsilon <= 0:
         return None
 
     # 計算量が重くなりすぎないよう代表点を均等に間引く
@@ -175,6 +188,13 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
     samples = [tuple(sum(d[k] for d in group) / len(group)
                      for k in (*axes, 'bx', 'by', 'bz')) for group in bins.values()]
     reach = 4 * cell
+    if 3 <= len(samples) <= 64:
+        nn_dists = sorted(
+            min(_dist3(a[:3], b[:3]) for j, b in enumerate(samples) if i != j)
+            for i, a in enumerate(samples)
+        )
+        median_nn = nn_dists[len(nn_dists) // 2]
+        reach = max(reach, min(0.55 * span, 1.5 * median_nn))
     neighbors = {}
     for s in samples:
         key = tuple(math.floor(p / reach) for p in s[:3])
@@ -187,9 +207,15 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
         margin = 0.25 * span
         trace_bounds = [(lo - margin, hi + margin) for lo, hi in bounds]
     else:
-        trace_bounds = bounds
+        # 平面測定（Z=0一定など）で1歩目に範囲外終了しないよう、薄い軸だけ最小限の厚みを持たせる
+        min_half = 2.5 * cell
+        trace_bounds = [
+            ((lo + hi) * 0.5 - min_half, (lo + hi) * 0.5 + min_half)
+            if (hi - lo) < 2.0 * min_half else (lo, hi)
+            for lo, hi in bounds
+        ]
 
-    max_sample_norm = max((math.hypot(s[3], s[4], s[5]) for s in samples), default=0.0)
+    max_sample_norm = max((_norm3(s[3], s[4], s[5]) for s in samples), default=0.0)
     min_field_norm = max_sample_norm * 0.02
 
     def sample_field(p):
@@ -197,7 +223,7 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
             key = tuple(math.floor(v / reach) for v in p)
             count = 0
             for s in neighbors.get(key, ()):
-                if math.dist(p, s[:3]) < reach:
+                if _dist3(p, s[:3]) < reach:
                     count += 1
                     if count >= 3:
                         break
@@ -206,7 +232,7 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
 
         if rbf_eval is not None:
             bx, by, bz = rbf_eval(p)
-            norm = math.hypot(bx, by, bz)
+            norm = _norm3(bx, by, bz)
             if norm < min_field_norm or not norm:
                 return None
             return (bx, by, bz, norm)
@@ -216,7 +242,7 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
         bx = by = bz = 0.0
         count = 0
         for s in neighbors.get(key, ()):
-            dist = math.dist(p, s[:3])
+            dist = _dist3(p, s[:3])
             if dist >= reach:
                 continue
             weight = (1 - dist / reach)**2 / max(dist, cell / 4)**2
@@ -224,7 +250,7 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
             by += weight * s[4]
             bz += weight * s[5]
             count += 1
-        norm = math.hypot(bx, by, bz)
+        norm = _norm3(bx, by, bz)
         if count < 3 or not norm:
             return None
         return (bx, by, bz, norm)
@@ -251,10 +277,10 @@ def estimate_field_lines(data, use_rbf=True, smoothing=0.05, extrapolate=False):
             q = tuple(v + sign * step_size * b / norm for v, b in zip(p, (bx, by, bz)))
             if any(v < lo or v > hi for v, (lo, hi) in zip(q, trace_bounds)):
                 break
-            if len(path) > 3 and math.dist(q, path[-2]) < cell / 4:
+            if len(path) > 3 and _dist3(q, path[-2]) < cell / 4:
                 break
             path.append(q)
-            if len(path) > 6 and math.dist(q, seed) < cell / 2:
+            if len(path) > 6 and _dist3(q, seed) < cell / 2:
                 break
             p = q
         return path
@@ -587,6 +613,8 @@ class UnifiedMagneticVisualizer:
         self.update_selection_info()
 
     def on_extrapolate_change(self):
+        if self.extrapolate_var.get() and not self.lines_var.get():
+            self.lines_var.set(True)
         self.field_lines = None
         self.redraw()
 
