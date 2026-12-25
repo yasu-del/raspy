@@ -1,0 +1,2 @@
+r,c,bx,by,bz,b_total,n_samples,bx_std,by_std,bz_std,bx_min,bx_max,by_min,by_max,bz_min,bz_max,is_reliable,timestamp,z
+0.0,0.0,-11.9125,18.4365,10.1548,24.1854,91,0.2763,0.3178,0.3331,-12.75,-10.875,17.25,19.5,8.1875,11.375,1,2026-12-25T14:03:47.085083,0.0
